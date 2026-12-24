@@ -1499,6 +1499,13 @@ choose_composite_alpha :: proc "contextless" (supported: vk.CompositeAlphaFlagsK
 	return {}
 }
 
+from_vk_surface_transform :: proc "contextless" (transform: vk.SurfaceTransformFlagsKHR) -> Surface_Transform {
+	if .ROTATE_90  in transform do return .Rotate_90
+	if .ROTATE_180 in transform do return .Rotate_180
+	if .ROTATE_270 in transform do return .Rotate_270
+	return .Identity
+}
+
 resolve_surface_extent :: proc "contextless" (
 	capabilities: ^vk.SurfaceCapabilitiesKHR,
 	fallback_width, fallback_height: u32,

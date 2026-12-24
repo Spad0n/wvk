@@ -114,6 +114,13 @@ set_drawable_extent :: proc(device: ^Device, width, height: u32, loc := #caller_
 	}
 }
 
+// Returns the pre-transform currently active on `device`'s swapchain (`.Identity` on headless devices).
+get_surface_transform :: proc(device: ^Device, loc := #caller_location) -> Surface_Transform {
+	assert(device != nil, "get_surface_transform called with a null device", loc)
+	if device.swapchain == nil do return .Identity
+	return from_vk_surface_transform(device.swapchain.transform)
+}
+
 get_drawable_extent :: proc(device: ^Device, loc := #caller_location) -> (extent_out: [2]u32, err: Error) {
 	assert(device != nil, "get_drawable_extent called with a null device", loc)
 	assert(device.acquired_swapchain == nil, "get_drawable_extent must be called outside presentation", loc)
@@ -209,8 +216,9 @@ acquire :: proc(commands: ^Command_Buffer, loc := #caller_location) -> (frame: S
 		commands.swapchain = swapchain
 		swapchain.transition_commands = commands
 		return {
-			render_view = &swapchain.render_views[image_index],
-			extent      = {swapchain.width, swapchain.height},
+			render_view   = &swapchain.render_views[image_index],
+			extent        = {swapchain.width, swapchain.height},
+			pre_transform = from_vk_surface_transform(swapchain.transform),
 		}, nil
 	}
 }

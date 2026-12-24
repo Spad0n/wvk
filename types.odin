@@ -1,5 +1,6 @@
 package wvk
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:sync"
 import vk "vendor:vulkan"
@@ -553,10 +554,78 @@ Device_Desc :: struct {
 	timestamp_query_count:         u32,
 }
 
+// Surface pre-rotation baked into the swapchain relative to the display's natural orientation.
+// On desktop and portrait mobile surfaces this is `.Identity`; on rotated mobile surfaces
+// (e.g. Android landscape) the application pre-rotates clip space by this transform for zero
+// compositor overhead.
+Surface_Transform :: enum u8 {
+	Identity   = 0,
+	Rotate_90  = 1,
+	Rotate_180 = 2,
+	Rotate_270 = 3,
+}
+
+// Returns the 2D clip-space pre-rotation matrix matching `transform` (det = +1, preserves winding).
+// Supports any Odin float type (`f16`, `f32`, `f64`, etc.) via `$T`.
+surface_transform_matrix_typed :: proc "contextless" (
+	transform: Surface_Transform,
+	$T: typeid,
+) -> matrix[4, 4]T where intrinsics.type_is_float(T) {
+	switch transform {
+	case .Identity:
+		return (matrix[4, 4]T)(1)
+	case .Rotate_90:
+		return matrix[4, 4]T{
+			0, -1, 0, 0,
+			1,  0, 0, 0,
+			0,  0, 1, 0,
+			0,  0, 0, 1,
+		}
+	case .Rotate_180:
+		return matrix[4, 4]T{
+			-1,  0, 0, 0,
+			 0, -1, 0, 0,
+			 0,  0, 1, 0,
+			 0,  0, 0, 1,
+		}
+	case .Rotate_270:
+		return matrix[4, 4]T{
+			 0, 1, 0, 0,
+			-1, 0, 0, 0,
+			 0, 0, 1, 0,
+			 0, 0, 0, 1,
+		}
+	}
+	return (matrix[4, 4]T)(1)
+}
+
+surface_transform_matrix_f16 :: proc "contextless" (transform: Surface_Transform) -> matrix[4, 4]f16 {
+	return surface_transform_matrix_typed(transform, f16)
+}
+
+surface_transform_matrix_f32 :: proc "contextless" (transform: Surface_Transform) -> matrix[4, 4]f32 {
+	return surface_transform_matrix_typed(transform, f32)
+}
+
+surface_transform_matrix_f64 :: proc "contextless" (transform: Surface_Transform) -> matrix[4, 4]f64 {
+	return surface_transform_matrix_typed(transform, f64)
+}
+
+/*
+Returns the 2D clip-space pre-rotation matrix matching `transform`, accepting:
+- `(transform)` -> `matrix[4, 4]f32`
+- `(transform, T)` -> `matrix[4, 4]T` for any float type `T` (`f16`, `f32`, `f64`, ...)
+*/
+surface_transform_matrix :: proc {
+	surface_transform_matrix_f32,
+	surface_transform_matrix_typed,
+}
+
 // Acquired swapchain image returned by `acquire`.
 Swapchain_Frame :: struct {
-	render_view: ^Render_View,
-	extent:      [2]u32,
+	render_view:   ^Render_View,
+	extent:        [2]u32,
+	pre_transform: Surface_Transform,
 }
 
 // Describes a placed texture for `get_texture_size_align` and `create_texture`.
