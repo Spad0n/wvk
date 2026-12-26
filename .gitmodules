@@ -1,0 +1,4 @@
+[submodule "odin-imgui"]
+	path = odin-imgui
+	url = https://gitlab.com/L-4/odin-imgui.git
+	ignore = dirty
