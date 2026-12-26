@@ -1,4 +1,19 @@
-build
-.xmake
+# Compiled executables & debug symbols
+*.exe
+*.pdb
+*.dSYM/
+example/counting_triangles/counting_triangles
+example/cube/cube
+example/image_downsampling/image_downsampling
+example/mt_multiqueue_pipeline/mt_multiqueue_pipeline
+example/mt_split_render_pass/mt_split_render_pass
+example/parallel_sort/parallel_sort
+example/triangle_vert/triangle_vert
+wvk_imgui/example/imgui_demo
+
+# Runtime generated files
+imgui.ini
+example/image_downsampling/output-*.png
+
+# Archives
 *.zip
-asan.supp
