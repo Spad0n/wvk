@@ -469,6 +469,7 @@ Stage_Flag :: enum u64 {
 	Transfer            = 7,
 	Host                = 8,
 	All_Commands        = 9,
+	Dispatch_Indirect   = 10,
 }
 Stage :: distinct bit_set[Stage_Flag; u64]
 
@@ -486,6 +487,7 @@ Access_Flag :: enum u64 {
 	Index_Read          = 9,
 	Host_Read           = 10,
 	Descriptor_Read     = 11,
+	Host_Write          = 12,
 }
 Access :: distinct bit_set[Access_Flag; u64]
 
@@ -874,6 +876,8 @@ Command_Buffer :: struct {
 	texture_set_comp_dirty: bool,
 	sampler_set_gfx_dirty:  bool,
 	sampler_set_comp_dirty: bool,
+	pending_barrier:        vk.MemoryBarrier2,
+	acquire_barrier:        vk.ImageMemoryBarrier2,
 	submitted:              bool,
 	has_epilogue:           bool,
 }

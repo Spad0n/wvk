@@ -109,10 +109,14 @@ destroy_texture :: proc(texture: ^Texture, loc := #caller_location) {
 }
 
 initialize_texture :: proc(commands: ^Command_Buffer, texture: ^Texture, loc := #caller_location) {
-	assert(commands != nil && texture != nil, "initialize_texture requires valid commands and texture", loc)
+	assert(commands != nil && texture != nil && commands.state == texture.state, "initialize_texture requires valid commands and texture", loc)
+	// Metadata initialization can access aliased storage and must follow any pending memory dependency.
+	flush_barriers(commands, loc)
 	image_barrier := [1]vk.ImageMemoryBarrier2{{
 		sType               = .IMAGE_MEMORY_BARRIER_2,
-		srcStageMask        = {},
+		// Chain after prior dependencies without re-flushing unrelated writes.
+		srcStageMask        = {.ALL_COMMANDS},
+		srcAccessMask       = {},
 		dstStageMask        = {.ALL_COMMANDS},
 		dstAccessMask       = {.MEMORY_READ, .MEMORY_WRITE},
 		oldLayout           = .UNDEFINED,

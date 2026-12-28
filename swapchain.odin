@@ -195,14 +195,15 @@ acquire :: proc(commands: ^Command_Buffer, loc := #caller_location) -> (frame: S
 		swapchain.acquired = true
 		swapchain.recreate_required = recreate_needed
 		device.acquired_swapchain = swapchain
-		barrier_info := [1]vk.ImageMemoryBarrier2{{
+		// Chain the layout transition after the color-output acquisition wait and merge into the next barrier flush.
+		commands.acquire_barrier = {
 			sType               = .IMAGE_MEMORY_BARRIER_2,
 			srcStageMask        = {.COLOR_ATTACHMENT_OUTPUT},
 			srcAccessMask       = {},
-			dstStageMask        = {.ALL_COMMANDS},
-			dstAccessMask       = {.MEMORY_READ, .MEMORY_WRITE},
+			dstStageMask        = {.COLOR_ATTACHMENT_OUTPUT},
+			dstAccessMask       = {.COLOR_ATTACHMENT_READ, .COLOR_ATTACHMENT_WRITE},
 			oldLayout           = .PRESENT_SRC_KHR if swapchain.initialized[image_index] else .UNDEFINED,
-			newLayout           = .GENERAL,
+			newLayout           = SWAPCHAIN_RENDER_LAYOUT,
 			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 			image               = swapchain.images[image_index],
@@ -211,8 +212,7 @@ acquire :: proc(commands: ^Command_Buffer, loc := #caller_location) -> (frame: S
 				levelCount = 1,
 				layerCount = 1,
 			},
-		}}
-		record_image_barriers(commands.command_buffer, barrier_info[:], loc)
+		}
 		commands.swapchain = swapchain
 		swapchain.transition_commands = commands
 		return {

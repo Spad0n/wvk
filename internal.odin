@@ -30,6 +30,12 @@ MAX_BINDLESS_TEXTURE_DESCRIPTORS :: 4096
 MAX_BINDLESS_SAMPLER_DESCRIPTORS :: 2048
 WVK_SHADER_STAGES                :: vk.ShaderStageFlags_ALL_GRAPHICS + {.COMPUTE}
 
+when ODIN_PLATFORM_SUBTARGET == .Android {
+	SWAPCHAIN_RENDER_LAYOUT :: vk.ImageLayout.COLOR_ATTACHMENT_OPTIMAL
+} else {
+	SWAPCHAIN_RENDER_LAYOUT :: vk.ImageLayout.GENERAL
+}
+
 UNIVERSAL_BUFFER_USAGE           :: vk.BufferUsageFlags{.SHADER_DEVICE_ADDRESS, .INDEX_BUFFER, .INDIRECT_BUFFER, .TRANSFER_SRC, .TRANSFER_DST}
 ADDRESS_FLAGS                    :: vk.AddressCommandFlagsKHR{.FULLY_BOUND}
 CPU_VISIBLE_REQUIRED_PROPERTIES  :: vk.MemoryPropertyFlags{.HOST_VISIBLE, .HOST_COHERENT}
@@ -522,16 +528,16 @@ from_vk_present_mode :: proc "contextless" (mode: vk.PresentModeKHR) -> (Present
 
 to_vk_stage :: proc "contextless" (stages: Stage) -> vk.PipelineStageFlags2 {
 	result: vk.PipelineStageFlags2
-	if .Indirect in stages            do result += {.DRAW_INDIRECT}
-	if .Index_Input in stages         do result += {.INDEX_INPUT}
-	if .Vertex in stages              do result += {.VERTEX_SHADER}
-	if .Depth_Stencil_Tests in stages do result += {.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS}
-	if .Fragment in stages            do result += {.FRAGMENT_SHADER}
-	if .Color_Output in stages        do result += {.COLOR_ATTACHMENT_OUTPUT}
-	if .Compute in stages             do result += {.COMPUTE_SHADER}
-	if .Transfer in stages            do result += {.COPY}
-	if .Host in stages                do result += {.HOST}
-	if .All_Commands in stages        do result += {.ALL_COMMANDS}
+	if .Indirect in stages || .Dispatch_Indirect in stages do result += {.DRAW_INDIRECT}
+	if .Index_Input in stages                              do result += {.INDEX_INPUT}
+	if .Vertex in stages                                   do result += {.VERTEX_SHADER}
+	if .Depth_Stencil_Tests in stages                      do result += {.EARLY_FRAGMENT_TESTS, .LATE_FRAGMENT_TESTS}
+	if .Fragment in stages                                 do result += {.FRAGMENT_SHADER}
+	if .Color_Output in stages                             do result += {.COLOR_ATTACHMENT_OUTPUT}
+	if .Compute in stages                                  do result += {.COMPUTE_SHADER}
+	if .Transfer in stages                                 do result += {.COPY}
+	if .Host in stages                                     do result += {.HOST}
+	if .All_Commands in stages                             do result += {.ALL_COMMANDS}
 	return result
 }
 
@@ -548,6 +554,7 @@ to_vk_access :: proc "contextless" (accesses: Access) -> vk.AccessFlags2 {
 	if .Indirect_Read in accesses       do result += {.INDIRECT_COMMAND_READ}
 	if .Index_Read in accesses          do result += {.INDEX_READ}
 	if .Host_Read in accesses           do result += {.HOST_READ}
+	if .Host_Write in accesses          do result += {.HOST_WRITE}
 	if .Descriptor_Read in accesses     do result += {.SHADER_SAMPLED_READ, .SHADER_STORAGE_READ}
 	return result
 }
@@ -1069,20 +1076,21 @@ record_image_barriers :: proc(command_buffer: vk.CommandBuffer, barriers: []vk.I
 	vk.CmdPipelineBarrier2(command_buffer, &dependency)
 }
 
-record_barrier :: proc(command_buffer: vk.CommandBuffer, before: Stage, before_access: Access, after: Stage, after_access: Access) {
-	memory_barrier := vk.MemoryBarrier2 {
-		sType         = .MEMORY_BARRIER_2,
-		srcStageMask  = to_vk_stage(before),
-		srcAccessMask = to_vk_access(before_access),
-		dstStageMask  = to_vk_stage(after),
-		dstAccessMask = to_vk_access(after_access),
-	}
+flush_barriers :: proc(commands: ^Command_Buffer, loc := #caller_location) {
+	assert(commands != nil, "flush_barriers called with a null command buffer", loc)
+	has_mem := commands.pending_barrier.sType != nil
+	has_img := commands.acquire_barrier.image != 0
+	if !has_mem && !has_img do return
 	dependency := vk.DependencyInfo {
-		sType              = .DEPENDENCY_INFO,
-		memoryBarrierCount = 1,
-		pMemoryBarriers    = &memory_barrier,
+		sType                   = .DEPENDENCY_INFO,
+		memoryBarrierCount      = 1 if has_mem else 0,
+		pMemoryBarriers         = &commands.pending_barrier if has_mem else nil,
+		imageMemoryBarrierCount = 1 if has_img else 0,
+		pImageMemoryBarriers    = &commands.acquire_barrier if has_img else nil,
 	}
-	vk.CmdPipelineBarrier2(command_buffer, &dependency)
+	vk.CmdPipelineBarrier2(commands.command_buffer, &dependency)
+	commands.pending_barrier = {}
+	commands.acquire_barrier = {}
 }
 
 enumerate_device_extensions :: proc(
@@ -2064,6 +2072,7 @@ bind_indices :: proc(commands: ^Command_Buffer, indices: Gpu_Ptr, type: Index_Ty
 }
 
 emit_root_pointer :: proc(commands: ^Command_Buffer, root: Gpu_Ptr, loc := #caller_location) {
+	flush_barriers(commands, loc)
 	if root.ptr == nil do return
 	address := u64(uintptr(root.ptr))
 	assert((address & 15) == 0, "root GPU address must be 16-byte aligned", loc)

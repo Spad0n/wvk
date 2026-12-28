@@ -75,7 +75,7 @@ read_timestamps :: proc(pool: ^Command_Pool, loc := #caller_location) -> Error {
 			int(size_of(u64) * commands.timestamp_count),
 			raw_data(commands.timestamp_results),
 			size_of(u64),
-			{._64, .WAIT},
+			{._64},
 		), "vkGetQueryPoolResults", 0, loc) or_return
 		for index: u32 = 0; index < commands.timestamp_count; index += 1 {
 			commands.timestamp_destinations[index]^ = commands.timestamp_results[index]
@@ -160,6 +160,8 @@ begin_commands :: proc(pool: ^Command_Pool, loc := #caller_location) -> (cmd: ^C
 	commands.texture_set_comp_dirty = false
 	commands.sampler_set_gfx_dirty = false
 	commands.sampler_set_comp_dirty = false
+	commands.pending_barrier = {}
+	commands.acquire_barrier = {}
 	commands.submitted = false
 	commands.has_epilogue = false
 	if commands.timestamp_pool != 0 {
@@ -170,6 +172,7 @@ begin_commands :: proc(pool: ^Command_Pool, loc := #caller_location) -> (cmd: ^C
 
 end_commands :: proc(commands: ^Command_Buffer, loc := #caller_location) -> Error {
 	assert(commands != nil, "end_commands called with a null command buffer", loc)
+	flush_barriers(commands, loc)
 	command_buffer := commands.command_buffer
 	if commands.swapchain != nil {
 		vk_check(vk.EndCommandBuffer(command_buffer), "vkEndCommandBuffer", 0, loc) or_return
@@ -193,10 +196,11 @@ end_commands :: proc(commands: ^Command_Buffer, loc := #caller_location) -> Erro
 		assert(swapchain.acquired && swapchain.transition_commands == commands, "swapchain transition commands mismatch", loc)
 		barrier_info := [1]vk.ImageMemoryBarrier2{{
 			sType               = .IMAGE_MEMORY_BARRIER_2,
-			srcStageMask        = {.ALL_COMMANDS},
-			srcAccessMask       = {.MEMORY_WRITE},
+			srcStageMask        = {.COLOR_ATTACHMENT_OUTPUT},
+			srcAccessMask       = {.COLOR_ATTACHMENT_WRITE},
 			dstStageMask        = {},
-			oldLayout           = .GENERAL,
+			dstAccessMask       = {},
+			oldLayout           = SWAPCHAIN_RENDER_LAYOUT,
 			newLayout           = .PRESENT_SRC_KHR,
 			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
@@ -306,6 +310,7 @@ write_timestamp :: proc(commands: ^Command_Buffer, cpu_destination: ^u64, stage:
 	if commands.timestamp_pool == 0 do return
 	assert(commands.timestamp_count < commands.state.timestamp_query_count, "write_timestamp exceeded timestamp_query_count", loc)
 	assert(cpu_destination != nil, "write_timestamp requires a non-nil destination", loc)
+	flush_barriers(commands, loc)
 	commands.timestamp_destinations[commands.timestamp_count] = cpu_destination
 	vk.CmdWriteTimestamp2(commands.command_buffer, to_vk_stage(stage), commands.timestamp_pool, commands.timestamp_count)
 	commands.timestamp_count += 1
@@ -397,6 +402,7 @@ begin_render_pass :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && len(desc.colors) <= MAX_COLOR_ATTACHMENTS, "begin_render_pass requires a valid command buffer and <= 8 color attachments", loc)
+	flush_barriers(commands, loc)
 	area_view: ^Render_View = nil
 	if len(desc.colors) > 0 {
 		area_view = desc.colors[0].render_view
@@ -413,7 +419,7 @@ begin_render_pass :: proc(
 		append(&color_attachments, vk.RenderingAttachmentInfo{
 			sType       = .RENDERING_ATTACHMENT_INFO,
 			imageView   = attachment.render_view.view,
-			imageLayout = .GENERAL,
+			imageLayout = SWAPCHAIN_RENDER_LAYOUT if attachment.render_view.swapchain_view else .GENERAL,
 			loadOp      = vk.AttachmentLoadOp(attachment.load),
 			storeOp     = vk.AttachmentStoreOp(attachment.store),
 			clearValue = {
@@ -470,6 +476,7 @@ begin_render_pass :: proc(
 
 end_render_pass :: proc(commands: ^Command_Buffer, loc := #caller_location) {
 	assert(commands != nil, "end_render_pass called with a null command buffer", loc)
+	flush_barriers(commands, loc)
 	vk.CmdEndRendering(commands.command_buffer)
 }
 
@@ -755,6 +762,7 @@ copy_memory_raw :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && commands.state != nil, "copy_memory requires a valid command buffer", loc)
+	flush_barriers(commands, loc)
 	bytes := source.size if byte_count == 0 else byte_count
 	assert(bytes > 0 && bytes <= source.size && bytes <= destination.size, "copy_memory requires 0 < bytes <= min(source.size, destination.size)", loc)
 	if commands.state.buffer_map != nil {
@@ -832,6 +840,7 @@ copy_memory_to_texture :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && commands.state != nil && destination != nil, "copy_memory_to_texture requires valid command buffer and texture", loc)
+	flush_barriers(commands, loc)
 	region := make_texture_copy_region(destination, copy_desc, source, loc)
 	if commands.state.buffer_map != nil {
 		buffer, offset := buffer_map_resolve(commands.state.buffer_map, source, loc)
@@ -864,6 +873,7 @@ copy_texture_to_memory :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && commands.state != nil && source != nil, "copy_texture_to_memory requires valid command buffer and texture", loc)
+	flush_barriers(commands, loc)
 	region := make_texture_copy_region(source, copy_desc, destination, loc)
 	if commands.state.buffer_map != nil {
 		buffer, offset := buffer_map_resolve(commands.state.buffer_map, destination, loc)
@@ -897,6 +907,7 @@ copy_texture :: proc(
 ) {
 	assert(commands != nil && commands.state != nil && source != nil && destination != nil, "copy_texture requires valid command buffer and textures", loc)
 	assert(source.state == commands.state && destination.state == commands.state, "copy_texture textures must belong to the command buffer's device", loc)
+	flush_barriers(commands, loc)
 
 	src_mip_w := max(source.width >> copy_desc.src_mip_level, 1)
 	src_mip_h := max(source.height >> copy_desc.src_mip_level, 1)
@@ -981,5 +992,11 @@ barrier :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil, "barrier called with a null command buffer", loc)
-	record_barrier(commands.command_buffer, before, before_access, after, after_access)
+	// Merge consecutive barriers into one VkMemoryBarrier2 to preserve dependency chains without redundant calls.
+	pending := &commands.pending_barrier
+	pending.sType          = .MEMORY_BARRIER_2
+	pending.srcStageMask  += to_vk_stage(before)
+	pending.srcAccessMask += to_vk_access(before_access)
+	pending.dstStageMask  += to_vk_stage(after)
+	pending.dstAccessMask += to_vk_access(after_access)
 }

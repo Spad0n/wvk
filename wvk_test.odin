@@ -123,6 +123,8 @@ test_device_caps_and_memory_types :: proc(t: ^testing.T) {
 		testing.expect(t, !caps.unified_image_layouts, "WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS should disable unified_image_layouts")
 	}
 	testing.expect(t, !caps.has_swapchain_maintenance, "headless device should report has_swapchain_maintenance == false")
+	testing.expect_value(t, to_vk_stage({.Dispatch_Indirect}), vk.PipelineStageFlags2{.DRAW_INDIRECT})
+	testing.expect_value(t, to_vk_access({.Host_Write}), vk.AccessFlags2{.HOST_WRITE})
 	when WVK_DISABLE_MULTI_QUEUE {
 		testing.expect(t, !caps.has_dedicated_compute_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated compute queue")
 		testing.expect(t, !caps.has_dedicated_transfer_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated transfer queue")
@@ -2020,3 +2022,98 @@ test_texture_allocator_and_tracking :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
+
+@(test)
+test_barrier_batching_and_texture_aliasing :: proc(t: ^testing.T) {
+	device, err := create_device()
+	if !expect_ok(t, err, "create_device") do return
+	defer destroy_device(device)
+
+	tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+	if !expect_ok(t, th_err, "create_texture_heap") do return
+	defer destroy_texture_heap(tex_heap)
+
+	// Place two textures at the EXACT same offset (0) in one Texture_Heap to exercise aliased reinitialization.
+	desc_a := Texture_Desc{
+		extent = {8, 8, 1},
+		format = .Rgba8_Unorm,
+		usage  = {.Transfer_Source, .Transfer_Destination, .Sampled},
+	}
+	desc_b := Texture_Desc{
+		extent = {4, 4, 1},
+		format = .Rgba8_Unorm,
+		usage  = {.Transfer_Source, .Transfer_Destination, .Sampled},
+	}
+	tex_a, ta_err := create_texture(device, desc_a, tex_heap, 0)
+	if !expect_ok(t, ta_err, "create_texture (alias A)") do return
+	defer destroy_texture(tex_a)
+
+	tex_b, tb_err := create_texture(device, desc_b, tex_heap, 0)
+	if !expect_ok(t, tb_err, "create_texture (alias B)") do return
+	defer destroy_texture(tex_b)
+
+	staging, sh_err := create_gpu_heap(device, 4096, .Cpu_Visible)
+	if !expect_ok(t, sh_err, "create_gpu_heap (staging)") do return
+	defer destroy_gpu_heap(staging)
+
+	readback, rh_err := create_gpu_heap(device, 4096, .Readback)
+	if !expect_ok(t, rh_err, "create_gpu_heap (readback)") do return
+	defer destroy_gpu_heap(readback)
+
+	up_bump := Bump_Allocator{range = staging.range}
+	src_a, sa_err := bump_allocate(&up_bump, [4]u8, 64)
+	if !expect_ok(t, sa_err, "bump_allocate (src_a)") do return
+	src_b, sb_err := bump_allocate(&up_bump, [4]u8, 16)
+	if !expect_ok(t, sb_err, "bump_allocate (src_b)") do return
+	for i in 0 ..< 64 do src_a.cpu[i] = {10, 20, 30, 255}
+	for i in 0 ..< 16 do src_b.cpu[i] = {200, 150, 90, 255}
+
+	rb_bump := Bump_Allocator{range = readback.range}
+	dst_a, da_err := bump_allocate(&rb_bump, [4]u8, 64)
+	if !expect_ok(t, da_err, "bump_allocate (dst_a)") do return
+	dst_b, db_err := bump_allocate(&rb_bump, [4]u8, 16)
+	if !expect_ok(t, db_err, "bump_allocate (dst_b)") do return
+
+	pool, pool_err := create_command_pool(device, .Main)
+	if !expect_ok(t, pool_err, "create_command_pool") do return
+	defer destroy_command_pool(pool)
+	timeline, tl_err := create_timeline_semaphore(device)
+	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
+	defer destroy_timeline_semaphore(timeline)
+
+	cmd, cmd_err := begin_commands(pool)
+	if !expect_ok(t, cmd_err, "begin_commands") do return
+
+	// 1. Initialize alias A, upload, test consecutive batched barriers before readback.
+	initialize_texture(cmd, tex_a)
+	copy_memory_to_texture(cmd, src_a, tex_a)
+	// Consecutive barrier() calls must merge into one VkMemoryBarrier2 before copy_texture_to_memory.
+	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute}, {.Shader_Read})
+	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+	testing.expect(t, cmd.pending_barrier.sType == .MEMORY_BARRIER_2, "barriers should remain batched until an action command")
+	copy_texture_to_memory(cmd, tex_a, dst_a)
+	testing.expect(t, cmd.pending_barrier.sType == nil, "copy_texture_to_memory must flush pending barriers")
+
+	// 2. Synchronize prior reads/writes of alias A, then reinitialize aliased memory as tex_b.
+	barrier(cmd, {.Transfer}, {.Transfer_Read, .Transfer_Write}, {.All_Commands}, {.Transfer_Write})
+	initialize_texture(cmd, tex_b)
+	testing.expect(t, cmd.pending_barrier.sType == nil, "initialize_texture must flush pending barriers before metadata init")
+	copy_memory_to_texture(cmd, src_b, tex_b)
+	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+	copy_texture_to_memory(cmd, tex_b, dst_b)
+	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	if !expect_ok(t, end_commands(cmd), "end_commands") do return
+	testing.expect(t, cmd.pending_barrier.sType == nil, "end_commands must flush trailing barriers")
+
+	pt := Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+	if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+
+	for i in 0 ..< 64 {
+		testing.expect_value(t, dst_a.cpu[i], [4]u8{10, 20, 30, 255})
+	}
+	for i in 0 ..< 16 {
+		testing.expect_value(t, dst_b.cpu[i], [4]u8{200, 150, 90, 255})
+	}
+}
+
