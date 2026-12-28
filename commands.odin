@@ -224,7 +224,7 @@ submit :: proc(
 			assert(cmd != nil && cmd.swapchain == nil, "swapchain commands require submit_and_present", loc)
 		}
 	}
-	return submit_commands(device, desc, queue, 0, 0, loc)
+	return submit_commands(device, desc, queue, 0, 0, 0, loc)
 }
 
 submit_and_present :: proc(
@@ -246,7 +246,9 @@ submit_and_present :: proc(
 	present_context := swapchain.present_context
 	assert(!present_context.present_pending && present_context.swapchain == 0, "present context is still pending", loc)
 	vk_check(vk.ResetFences(device.device, 1, &present_context.presented), "vkResetFences (present)", 0, loc) or_return
-	submit_commands(device, desc, .Main, present_context.acquired, present_context.rendered, loc) or_return
+	rendered_sem := present_context.rendered if device.swapchain_maintenance else swapchain.rendered[swapchain.image_index]
+	submit_fence := vk.Fence(0) if device.swapchain_maintenance else present_context.presented
+	submit_commands(device, desc, .Main, present_context.acquired, rendered_sem, submit_fence, loc) or_return
 	swapchain.transition_commands.swapchain = nil
 	swapchain.transition_commands = nil
 	swapchain.initialized[swapchain.image_index] = true
@@ -265,9 +267,9 @@ submit_and_present :: proc(
 	}
 	present_info := vk.PresentInfoKHR {
 		sType              = .PRESENT_INFO_KHR,
-		pNext              = &mode_info,
+		pNext              = &mode_info if device.swapchain_maintenance else nil,
 		waitSemaphoreCount = 1,
-		pWaitSemaphores    = &present_context.rendered,
+		pWaitSemaphores    = &rendered_sem,
 		swapchainCount     = 1,
 		pSwapchains        = &swapchain.handle,
 		pImageIndices      = &swapchain.image_index,

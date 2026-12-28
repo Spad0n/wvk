@@ -128,8 +128,9 @@ create_device :: proc(
 
 	inst_ext_slice := instance_extensions[:instance_extension_count]
 	state.swapchain_color_space_enabled = presentation && has_extension_name(inst_ext_slice, vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
-	khr_surface_maintenance1 := presentation && !WVK_DISABLE_KHR_SWAPCHAIN_MAINTENANCE && has_extension_name(inst_ext_slice, vk.KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
-	ext_surface_maintenance1 := presentation && has_extension_name(inst_ext_slice, vk.EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+	has_surface_caps2 := presentation && has_extension_name(inst_ext_slice, vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
+	khr_surface_maintenance1 := !WVK_DISABLE_SWAPCHAIN_MAINTENANCE && has_surface_caps2 && !WVK_DISABLE_KHR_SWAPCHAIN_MAINTENANCE && has_extension_name(inst_ext_slice, vk.KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+	ext_surface_maintenance1 := !WVK_DISABLE_SWAPCHAIN_MAINTENANCE && has_surface_caps2 && has_extension_name(inst_ext_slice, vk.EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
 
 	if presentation {
 		for user_ext in present_setup.instance_extensions {
@@ -137,17 +138,8 @@ create_device :: proc(
 				return nil, unsupported_err(.Missing_Instance_Extension, string(user_ext), loc)
 			}
 		}
-		required_inst_exts := [?]cstring{
-			vk.KHR_SURFACE_EXTENSION_NAME,
-			vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME,
-		}
-		for req_ext in required_inst_exts {
-			if !has_extension_name(inst_ext_slice, req_ext) {
-				return nil, unsupported_err(.Missing_Instance_Extension, string(req_ext), loc)
-			}
-		}
-		if !khr_surface_maintenance1 && !ext_surface_maintenance1 {
-			return nil, unsupported_err(.Missing_Instance_Extension, "VK_KHR_surface_maintenance1 or VK_EXT_surface_maintenance1", loc)
+		if !has_extension_name(inst_ext_slice, vk.KHR_SURFACE_EXTENSION_NAME) {
+			return nil, unsupported_err(.Missing_Instance_Extension, string(vk.KHR_SURFACE_EXTENSION_NAME), loc)
 		}
 		if actual_desc.swapchain_color_space != .Srgb && !state.swapchain_color_space_enabled {
 			return nil, unsupported_err(.Color_Space_Unsupported, string(vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME), loc)
@@ -176,7 +168,9 @@ create_device :: proc(
 			add_unique_extension(&enabled_instance_extensions, vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
 		}
 		add_unique_extension(&enabled_instance_extensions, vk.KHR_SURFACE_EXTENSION_NAME)
-		add_unique_extension(&enabled_instance_extensions, vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
+		if has_surface_caps2 {
+			add_unique_extension(&enabled_instance_extensions, vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
+		}
 		if khr_surface_maintenance1 {
 			add_unique_extension(&enabled_instance_extensions, vk.KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
 		}
@@ -237,6 +231,7 @@ create_device :: proc(
 	has_selected := false
 	selected_score := -1
 	last_missing_ext := ""
+	last_rejection_reason := ""
 
 	for index: u32 = 0; index < physical_device_count; index += 1 {
 		physical_device := physical_devices[index]
@@ -245,6 +240,8 @@ create_device :: proc(
 		if !compatible {
 			if len(candidate.missing_extension) > 0 {
 				last_missing_ext = candidate.missing_extension
+			} else if len(candidate.rejection_reason) > 0 {
+				last_rejection_reason = candidate.rejection_reason
 			}
 			continue
 		}
@@ -262,7 +259,8 @@ create_device :: proc(
 		if len(last_missing_ext) > 0 {
 			return nil, unsupported_err(.Missing_Device_Extension, last_missing_ext, loc)
 		}
-		return nil, unsupported_err(.No_Compatible_Device, "no compatible Vulkan 1.3 GPU found", loc)
+		detail := last_rejection_reason if len(last_rejection_reason) > 0 else "no compatible Vulkan 1.3 GPU found"
+		return nil, unsupported_err(.No_Compatible_Device, detail, loc)
 	}
 
 	state.physical_device = selected.physical_device
@@ -271,6 +269,7 @@ create_device :: proc(
 	state.max_timeline_value_difference = selected.vulkan12_properties.maxTimelineSemaphoreValueDifference
 	state.memory_properties = selected.memory_properties
 	state.texture_compression_etc2 = selected.texture_compression_etc2
+	state.swapchain_maintenance = selected.swapchain_maintenance
 	for format in Format {
 		if format != .Undefined {
 			state.format_features[format] = optimal_format_features(state.physical_device, format)
@@ -315,7 +314,7 @@ create_device :: proc(
 	}
 
 	enabled_features: Queried_Features
-	init_queried_features(&enabled_features, selected.address_commands, selected.unified_image_layouts, presentation)
+	init_queried_features(&enabled_features, selected.address_commands, selected.unified_image_layouts, selected.swapchain_maintenance)
 	enabled_features.core.features.imageCubeArray                                 = b32(selected.image_cube_array)
 	enabled_features.core.features.samplerAnisotropy                              = true
 	enabled_features.core.features.shaderInt16                                    = true
@@ -330,13 +329,12 @@ create_device :: proc(
 	enabled_features.core.features.fragmentStoresAndAtomics                       = true
 	enabled_features.core.features.vertexPipelineStoresAndAtomics                 = b32(selected.vertex_pipeline_stores_and_atomics)
 	enabled_features.core.features.shaderStorageImageReadWithoutFormat            = b32(selected.storage_read_without_format)
-	enabled_features.core.features.shaderStorageImageWriteWithoutFormat           = true
 	enabled_features.core.features.multiDrawIndirect                              = true
 	enabled_features.core.features.drawIndirectFirstInstance                      = true
 	enabled_features.core.features.shaderSampledImageArrayDynamicIndexing         = true
 	enabled_features.core.features.shaderStorageImageArrayDynamicIndexing         = true
 	enabled_features.vulkan11.storageBuffer16BitAccess                            = true
-	enabled_features.vulkan11.storagePushConstant16                               = true
+	enabled_features.vulkan11.storagePushConstant16                               = b32(selected.storage_push_constant16)
 	enabled_features.vulkan11.storageInputOutput16                                = b32(selected.storage_input_output16)
 	enabled_features.vulkan11.shaderDrawParameters                                = true
 	enabled_features.vulkan12.drawIndirectCount                                   = b32(selected.draw_indirect_count)
@@ -358,7 +356,7 @@ create_device :: proc(
 	enabled_features.vulkan13.shaderDemoteToHelperInvocation                      = b32(selected.shader_demote_to_helper_invocation)
 	enabled_features.address_commands.deviceAddressCommands                       = b32(selected.address_commands)
 	enabled_features.unified_image_layouts.unifiedImageLayouts                    = b32(selected.unified_image_layouts)
-	enabled_features.swapchain_maintenance.swapchainMaintenance1                  = b32(presentation)
+	enabled_features.swapchain_maintenance.swapchainMaintenance1                  = b32(selected.swapchain_maintenance)
 
 	enabled_device_extensions: [dynamic; 8]cstring
 	if selected.address_commands {
@@ -369,7 +367,9 @@ create_device :: proc(
 	}
 	if presentation {
 		append(&enabled_device_extensions, vk.KHR_SWAPCHAIN_EXTENSION_NAME)
-		append(&enabled_device_extensions, vk.KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME if selected.khr_swapchain_maintenance else vk.EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+		if selected.swapchain_maintenance {
+			append(&enabled_device_extensions, vk.KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME if selected.khr_swapchain_maintenance else vk.EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+		}
 	}
 
 	device_info := vk.DeviceCreateInfo {
@@ -499,6 +499,9 @@ create_device :: proc(
 		draw_indirect_count                = selected.draw_indirect_count,
 		depth_clamp                        = selected.depth_clamp,
 		fill_mode_non_solid                = selected.fill_mode_non_solid,
+		storage_push_constant16            = selected.storage_push_constant16,
+		unified_image_layouts              = selected.unified_image_layouts,
+		has_swapchain_maintenance          = selected.swapchain_maintenance,
 	}
 
 	if presentation {

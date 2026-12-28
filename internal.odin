@@ -23,7 +23,7 @@ MAX_COLOR_ATTACHMENTS            :: 8
 MAX_SWAPCHAIN_IMAGES             :: 8
 DEFAULT_PRESENT_CONTEXTS         :: 2
 GPU_ALLOCATION_ALIGNMENT         :: 16
-MAX_SURFACE_FORMATS              :: 128
+MAX_SURFACE_FORMATS              :: 256 // Wayland HDR/color-management can expose > 128 format/colorSpace pairs.
 MAX_SURFACE_PRESENT_MODES        :: 16
 FORMAT_COUNT                     :: len(Format)
 MAX_BINDLESS_TEXTURE_DESCRIPTORS :: 4096
@@ -47,6 +47,7 @@ WVK_DISABLE_MULTI_QUEUE                 :: #config(WVK_DISABLE_MULTI_QUEUE, WVK_
 WVK_DISABLE_DRAW_INDIRECT_COUNT         :: #config(WVK_DISABLE_DRAW_INDIRECT_COUNT, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_DEPTH_CLAMP                 :: #config(WVK_DISABLE_DEPTH_CLAMP, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_WIREFRAME                   :: #config(WVK_DISABLE_WIREFRAME, WVK_MINIMAL_PROFILE)
+WVK_DISABLE_SWAPCHAIN_MAINTENANCE       :: #config(WVK_DISABLE_SWAPCHAIN_MAINTENANCE, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_KHR_SWAPCHAIN_MAINTENANCE   :: #config(WVK_DISABLE_KHR_SWAPCHAIN_MAINTENANCE, false)
 
 g_vulkan_lib: dynlib.Library
@@ -180,6 +181,7 @@ Swapchain :: struct {
 	state:                    ^Device,
 	handle:                   vk.SwapchainKHR,
 	images:                   [MAX_SWAPCHAIN_IMAGES]vk.Image,
+	rendered:                 [MAX_SWAPCHAIN_IMAGES]vk.Semaphore, // Used only when `!device.swapchain_maintenance`.
 	render_views:             [MAX_SWAPCHAIN_IMAGES]Render_View,
 	initialized:              [MAX_SWAPCHAIN_IMAGES]bool,
 	image_count:              u32,
@@ -228,14 +230,17 @@ Candidate :: struct {
 	texture_compression_astc:           bool,
 	texture_compression_etc2:           bool,
 	storage_input_output16:             bool,
+	storage_push_constant16:            bool,
 	storage_read_without_format:        bool,
 	vertex_pipeline_stores_and_atomics: bool,
 	shader_demote_to_helper_invocation: bool,
 	draw_indirect_count:                bool,
 	depth_clamp:                        bool,
 	fill_mode_non_solid:                bool,
+	swapchain_maintenance:              bool,
 	khr_swapchain_maintenance:          bool,
 	missing_extension:                  string,
+	rejection_reason:                   string,
 }
 
 Prepared_Texture :: struct {
@@ -1176,12 +1181,9 @@ inspect_candidate :: proc(
 		output.missing_extension = string(vk.KHR_SWAPCHAIN_EXTENSION_NAME)
 		return false, nil
 	}
-	khr_swapchain_maintenance1 := surface != 0 && khr_surface_maintenance1 && has_extension_name(ext_slice, vk.KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
-	ext_swapchain_maintenance1 := surface != 0 && ext_surface_maintenance1 && has_extension_name(ext_slice, vk.EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
-	if surface != 0 && !khr_swapchain_maintenance1 && !ext_swapchain_maintenance1 {
-		output.missing_extension = "VK_KHR_swapchain_maintenance1 or VK_EXT_swapchain_maintenance1"
-		return false, nil
-	}
+	khr_swapchain_maintenance1 := !WVK_DISABLE_SWAPCHAIN_MAINTENANCE && surface != 0 && khr_surface_maintenance1 && has_extension_name(ext_slice, vk.KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+	ext_swapchain_maintenance1 := !WVK_DISABLE_SWAPCHAIN_MAINTENANCE && surface != 0 && ext_surface_maintenance1 && has_extension_name(ext_slice, vk.EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+	has_swapchain_maint_ext := khr_swapchain_maintenance1 || ext_swapchain_maintenance1
 
 	result := Candidate {
 		physical_device          = physical_device,
@@ -1196,10 +1198,12 @@ inspect_candidate :: proc(
 	result.properties = properties2.properties
 	result.vulkan12_properties.pNext = nil
 	if result.properties.apiVersion < vk.API_VERSION_1_3 {
+		output.rejection_reason = "Vulkan 1.3 or newer is required"
 		return false, nil
 	}
 	if result.properties.limits.maxPushConstantsSize < size_of(u64) ||
 	   result.properties.limits.maxBoundDescriptorSets < 2 {
+		output.rejection_reason = "insufficient push constant size or bound descriptor set limit"
 		return false, nil
 	}
 
@@ -1213,45 +1217,53 @@ inspect_candidate :: proc(
 			break
 		}
 	}
-	if !cpu_visible_memory do return false, nil
+	if !cpu_visible_memory {
+		output.rejection_reason = "no usable host-visible coherent memory type"
+		return false, nil
+	}
 
 	features: Queried_Features
-	init_queried_features(&features, address_commands_extension, unified_image_layouts_extension, surface != 0)
+	init_queried_features(&features, address_commands_extension, unified_image_layouts_extension, has_swapchain_maint_ext)
 	vk.GetPhysicalDeviceFeatures2(physical_device, &features.core)
 
-	required_features :=
-		features.core.features.shaderInt16 &&
-		features.core.features.shaderInt64 &&
-		features.core.features.samplerAnisotropy &&
-		features.core.features.depthBiasClamp &&
-		features.core.features.independentBlend &&
-		features.core.features.fragmentStoresAndAtomics &&
-		features.core.features.shaderStorageImageWriteWithoutFormat &&
-		features.core.features.multiDrawIndirect &&
-		features.core.features.drawIndirectFirstInstance &&
-		features.core.features.shaderSampledImageArrayDynamicIndexing &&
-		features.core.features.shaderStorageImageArrayDynamicIndexing &&
-		features.vulkan11.storageBuffer16BitAccess &&
-		features.vulkan11.storagePushConstant16 &&
-		features.vulkan11.shaderDrawParameters &&
-		features.vulkan12.shaderFloat16 &&
-		features.vulkan12.scalarBlockLayout &&
-		features.vulkan12.bufferDeviceAddress &&
-		features.vulkan12.timelineSemaphore &&
-		features.vulkan12.descriptorIndexing &&
-		features.vulkan12.runtimeDescriptorArray &&
-		features.vulkan12.shaderSampledImageArrayNonUniformIndexing &&
-		features.vulkan12.shaderStorageImageArrayNonUniformIndexing &&
-		features.vulkan12.descriptorBindingSampledImageUpdateAfterBind &&
-		features.vulkan12.descriptorBindingStorageImageUpdateAfterBind &&
-		features.vulkan12.descriptorBindingPartiallyBound &&
-		features.vulkan13.synchronization2 &&
-		features.vulkan13.dynamicRendering &&
-		features.vulkan13.maintenance4 &&
-		(features.core.features.textureCompressionBC || features.core.features.textureCompressionASTC_LDR) &&
-		(surface == 0 || features.swapchain_maintenance.swapchainMaintenance1)
-
-	if !required_features do return false, nil
+	Required_Feature :: struct {
+		available: b32,
+		name:      string,
+	}
+	required_checks := [?]Required_Feature{
+		{features.core.features.shaderInt16,                                     "missing required feature: shaderInt16"},
+		{features.core.features.shaderInt64,                                     "missing required feature: shaderInt64"},
+		{features.core.features.samplerAnisotropy,                               "missing required feature: samplerAnisotropy"},
+		{features.core.features.depthBiasClamp,                                  "missing required feature: depthBiasClamp"},
+		{features.core.features.independentBlend,                                "missing required feature: independentBlend"},
+		{features.core.features.fragmentStoresAndAtomics,                        "missing required feature: fragmentStoresAndAtomics"},
+		{features.core.features.multiDrawIndirect,                               "missing required feature: multiDrawIndirect"},
+		{features.core.features.drawIndirectFirstInstance,                       "missing required feature: drawIndirectFirstInstance"},
+		{features.core.features.shaderSampledImageArrayDynamicIndexing,          "missing required feature: shaderSampledImageArrayDynamicIndexing"},
+		{features.core.features.shaderStorageImageArrayDynamicIndexing,          "missing required feature: shaderStorageImageArrayDynamicIndexing"},
+		{features.vulkan11.storageBuffer16BitAccess,                             "missing required feature: storageBuffer16BitAccess"},
+		{features.vulkan11.shaderDrawParameters,                                 "missing required feature: shaderDrawParameters"},
+		{features.vulkan12.shaderFloat16,                                        "missing required feature: shaderFloat16"},
+		{features.vulkan12.scalarBlockLayout,                                    "missing required feature: scalarBlockLayout"},
+		{features.vulkan12.bufferDeviceAddress,                                  "missing required feature: bufferDeviceAddress"},
+		{features.vulkan12.timelineSemaphore,                                    "missing required feature: timelineSemaphore"},
+		{features.vulkan12.descriptorIndexing,                                   "missing required feature: descriptorIndexing"},
+		{features.vulkan12.runtimeDescriptorArray,                               "missing required feature: runtimeDescriptorArray"},
+		{features.vulkan12.shaderSampledImageArrayNonUniformIndexing,            "missing required feature: shaderSampledImageArrayNonUniformIndexing"},
+		{features.vulkan12.shaderStorageImageArrayNonUniformIndexing,            "missing required feature: shaderStorageImageArrayNonUniformIndexing"},
+		{features.vulkan12.descriptorBindingSampledImageUpdateAfterBind,         "missing required feature: descriptorBindingSampledImageUpdateAfterBind"},
+		{features.vulkan12.descriptorBindingStorageImageUpdateAfterBind,         "missing required feature: descriptorBindingStorageImageUpdateAfterBind"},
+		{features.vulkan12.descriptorBindingPartiallyBound,                      "missing required feature: descriptorBindingPartiallyBound"},
+		{features.vulkan13.synchronization2,                                     "missing required feature: synchronization2"},
+		{features.vulkan13.dynamicRendering,                                     "missing required feature: dynamicRendering"},
+		{features.vulkan13.maintenance4,                                         "missing required feature: maintenance4"},
+	}
+	for check in required_checks {
+		if !check.available {
+			output.rejection_reason = check.name
+			return false, nil
+		}
+	}
 
 	result.address_commands                   = address_commands_extension && bool(features.address_commands.deviceAddressCommands)
 	result.unified_image_layouts              = unified_image_layouts_extension && bool(features.unified_image_layouts.unifiedImageLayouts)
@@ -1260,12 +1272,14 @@ inspect_candidate :: proc(
 	result.texture_compression_astc           = bool(features.core.features.textureCompressionASTC_LDR)
 	result.texture_compression_etc2           = bool(features.core.features.textureCompressionETC2)
 	result.storage_input_output16             = bool(features.vulkan11.storageInputOutput16)
+	result.storage_push_constant16            = bool(features.vulkan11.storagePushConstant16)
 	result.storage_read_without_format        = bool(features.core.features.shaderStorageImageReadWithoutFormat)
 	result.vertex_pipeline_stores_and_atomics = bool(features.core.features.vertexPipelineStoresAndAtomics)
 	result.shader_demote_to_helper_invocation = bool(features.vulkan13.shaderDemoteToHelperInvocation)
 	result.draw_indirect_count                = bool(features.vulkan12.drawIndirectCount)
 	result.depth_clamp                        = bool(features.core.features.depthClamp)
 	result.fill_mode_non_solid                = bool(features.core.features.fillModeNonSolid)
+	result.swapchain_maintenance              = has_swapchain_maint_ext && bool(features.swapchain_maintenance.swapchainMaintenance1)
 	result.khr_swapchain_maintenance          = khr_swapchain_maintenance1
 
 	when WVK_DISABLE_DEVICE_ADDRESS_COMMANDS     do result.address_commands                   = false
@@ -1434,6 +1448,34 @@ retire_swapchain_handle :: proc(swapchain: ^Swapchain, loc := #caller_location) 
 		return nil
 	}
 
+	if !device.swapchain_maintenance {
+		// Core WSI has no present-completion fence: drain the presentation queue only on retirement.
+		main_q := device_queue(device, .Main)
+		sync.mutex_lock(&main_q.mutex)
+		wait_res := vk.QueueWaitIdle(main_q.queue)
+		sync.mutex_unlock(&main_q.mutex)
+		vk_check(wait_res, "vkQueueWaitIdle (swapchain retirement)", 0, loc) or_return
+		device_drain_contexts(device, loc) or_return
+		for index: u32 = 0; index < swapchain.image_count; index += 1 {
+			if swapchain.render_views[index].view != 0 {
+				vk.DestroyImageView(device.device, swapchain.render_views[index].view, nil)
+			}
+			if swapchain.rendered[index] != 0 {
+				vk.DestroySemaphore(device.device, swapchain.rendered[index], nil)
+			}
+			swapchain.render_views[index] = {}
+			swapchain.rendered[index] = 0
+			swapchain.images[index] = 0
+			swapchain.initialized[index] = false
+		}
+		vk.DestroySwapchainKHR(device.device, swapchain.handle, nil)
+		swapchain.image_count = 0
+		swapchain.handle = 0
+		swapchain.width = 0
+		swapchain.height = 0
+		return nil
+	}
+
 	device_poll_present_contexts(device, loc) or_return
 	retired := Retired_Swapchain {
 		handle = swapchain.handle,
@@ -1575,43 +1617,54 @@ recreate_swapchain :: proc(swapchain: ^Swapchain, loc := #caller_location) -> Er
 	swapchain.supported_present_modes = supported_modes
 	if !present_mode_supported do return unsupported_err(.Present_Mode_Unsupported, "requested present mode is not supported by surface", loc)
 
-	present_mode_info := vk.SurfacePresentModeKHR {
-		sType       = .SURFACE_PRESENT_MODE_KHR,
-		presentMode = present_mode,
-	}
-	surface_info := vk.PhysicalDeviceSurfaceInfo2KHR {
-		sType   = .PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
-		pNext   = &present_mode_info,
-		surface = device.surface,
-	}
-	compat_info := vk.SurfacePresentModeCompatibilityKHR {
-		sType = .SURFACE_PRESENT_MODE_COMPATIBILITY_KHR,
-	}
-	capabilities_info := vk.SurfaceCapabilities2KHR {
-		sType = .SURFACE_CAPABILITIES_2_KHR,
-		pNext = &compat_info,
-	}
-	vk_check(
-		vk.GetPhysicalDeviceSurfaceCapabilities2KHR(device.physical_device, &surface_info, &capabilities_info),
-		"vkGetPhysicalDeviceSurfaceCapabilities2KHR",
-		0,
-		loc,
-	) or_return
-
+	capabilities: vk.SurfaceCapabilitiesKHR
 	raw_compat_modes: [MAX_SURFACE_PRESENT_MODES]vk.PresentModeKHR
-	raw_compat_count := min(compat_info.presentModeCount, MAX_SURFACE_PRESENT_MODES)
-	if raw_compat_count > 0 {
-		compat_info.presentModeCount = raw_compat_count
-		compat_info.pPresentModes = &raw_compat_modes[0]
+	raw_compat_count: u32 = 0
+	if device.swapchain_maintenance {
+		present_mode_info := vk.SurfacePresentModeKHR {
+			sType       = .SURFACE_PRESENT_MODE_KHR,
+			presentMode = present_mode,
+		}
+		surface_info := vk.PhysicalDeviceSurfaceInfo2KHR {
+			sType   = .PHYSICAL_DEVICE_SURFACE_INFO_2_KHR,
+			pNext   = &present_mode_info,
+			surface = device.surface,
+		}
+		compat_info := vk.SurfacePresentModeCompatibilityKHR {
+			sType = .SURFACE_PRESENT_MODE_COMPATIBILITY_KHR,
+		}
+		capabilities_info := vk.SurfaceCapabilities2KHR {
+			sType = .SURFACE_CAPABILITIES_2_KHR,
+			pNext = &compat_info,
+		}
 		vk_check(
 			vk.GetPhysicalDeviceSurfaceCapabilities2KHR(device.physical_device, &surface_info, &capabilities_info),
 			"vkGetPhysicalDeviceSurfaceCapabilities2KHR",
 			0,
 			loc,
 		) or_return
-		raw_compat_count = compat_info.presentModeCount
+
+		raw_compat_count = min(compat_info.presentModeCount, MAX_SURFACE_PRESENT_MODES)
+		if raw_compat_count > 0 {
+			compat_info.presentModeCount = raw_compat_count
+			compat_info.pPresentModes = &raw_compat_modes[0]
+			vk_check(
+				vk.GetPhysicalDeviceSurfaceCapabilities2KHR(device.physical_device, &surface_info, &capabilities_info),
+				"vkGetPhysicalDeviceSurfaceCapabilities2KHR",
+				0,
+				loc,
+			) or_return
+			raw_compat_count = compat_info.presentModeCount
+		}
+		capabilities = capabilities_info.surfaceCapabilities
+	} else {
+		vk_check(
+			vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(device.physical_device, device.surface, &capabilities),
+			"vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+			0,
+			loc,
+		) or_return
 	}
-	capabilities := capabilities_info.surfaceCapabilities
 
 	extent, extent_ok := resolve_surface_extent(&capabilities, swapchain.fallback_width, swapchain.fallback_height, swapchain.has_fallback_extent)
 	if !extent_ok do return unsupported_err(.Surface_Configuration, "surface has variable extent without fallback dimensions", loc)
@@ -1720,9 +1773,18 @@ recreate_swapchain :: proc(swapchain: ^Swapchain, loc := #caller_location) -> Er
 		presentModeCount = u32(len(compatible_modes)),
 		pPresentModes    = raw_data(compatible_modes[:]),
 	}
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		swapchain_sharing_mode := vk.SharingMode.EXCLUSIVE
+		swapchain_q_count: u32 = 0
+		swapchain_q_indices: [^]u32 = nil
+	} else {
+		swapchain_sharing_mode := vk.SharingMode.CONCURRENT if len(device.queue_families) > 1 else vk.SharingMode.EXCLUSIVE
+		swapchain_q_count      := u32(len(device.queue_families)) if len(device.queue_families) > 1 else 0
+		swapchain_q_indices    := raw_data(device.queue_families[:]) if len(device.queue_families) > 1 else nil
+	}
 	create_info := vk.SwapchainCreateInfoKHR {
 		sType                 = .SWAPCHAIN_CREATE_INFO_KHR,
-		pNext                 = &present_modes_info,
+		pNext                 = &present_modes_info if device.swapchain_maintenance else nil,
 		surface               = device.surface,
 		minImageCount         = requested_image_count,
 		imageFormat           = requested_format,
@@ -1730,9 +1792,9 @@ recreate_swapchain :: proc(swapchain: ^Swapchain, loc := #caller_location) -> Er
 		imageExtent           = extent,
 		imageArrayLayers      = 1,
 		imageUsage            = {.COLOR_ATTACHMENT},
-		imageSharingMode      = .CONCURRENT if len(device.queue_families) > 1 else .EXCLUSIVE,
-		queueFamilyIndexCount = u32(len(device.queue_families)) if len(device.queue_families) > 1 else 0,
-		pQueueFamilyIndices   = raw_data(device.queue_families[:]) if len(device.queue_families) > 1 else nil,
+		imageSharingMode      = swapchain_sharing_mode,
+		queueFamilyIndexCount = swapchain_q_count,
+		pQueueFamilyIndices   = swapchain_q_indices,
 		preTransform          = capabilities.currentTransform,
 		compositeAlpha        = composite_alpha,
 		presentMode           = present_mode,
@@ -1785,8 +1847,30 @@ recreate_swapchain :: proc(swapchain: ^Swapchain, loc := #caller_location) -> Er
 		}
 	}
 
+	rendered: [MAX_SWAPCHAIN_IMAGES]vk.Semaphore
+	if !device.swapchain_maintenance {
+		semaphore_info := vk.SemaphoreCreateInfo {
+			sType = .SEMAPHORE_CREATE_INFO,
+		}
+		for index: u32 = 0; index < image_count; index += 1 {
+			result = vk.CreateSemaphore(device.device, &semaphore_info, nil, &rendered[index])
+			if result != .SUCCESS {
+				for created: u32 = 0; created < index; created += 1 {
+					vk.DestroySemaphore(device.device, rendered[created], nil)
+				}
+				for image_i: u32 = 0; image_i < image_count; image_i += 1 {
+					vk.DestroyImageView(device.device, views[image_i], nil)
+				}
+				vk.DestroySwapchainKHR(device.device, new_handle, nil)
+				_ = retire_swapchain_handle(swapchain, loc)
+				return vk_check(result, "vkCreateSemaphore (swapchain image)", 0, loc)
+			}
+		}
+	}
+
 	if err := retire_swapchain_handle(swapchain, loc); err != nil {
 		for index: u32 = 0; index < image_count; index += 1 {
+			if rendered[index] != 0 do vk.DestroySemaphore(device.device, rendered[index], nil)
 			vk.DestroyImageView(device.device, views[index], nil)
 		}
 		vk.DestroySwapchainKHR(device.device, new_handle, nil)
@@ -1802,6 +1886,7 @@ recreate_swapchain :: proc(swapchain: ^Swapchain, loc := #caller_location) -> Er
 	swapchain.recreate_required = false
 	for index: u32 = 0; index < image_count; index += 1 {
 		swapchain.images[index] = images[index]
+		swapchain.rendered[index] = rendered[index]
 		swapchain.render_views[index] = {
 			state          = device,
 			view           = views[index],
@@ -2021,6 +2106,7 @@ submit_commands :: proc(
 	queue_role: Queue,
 	wait_semaphore: vk.Semaphore,
 	signal_semaphore: vk.Semaphore,
+	fence: vk.Fence = 0,
 	loc := #caller_location,
 ) -> Error {
 	q := device_queue(device, queue_role)
@@ -2108,7 +2194,7 @@ submit_commands :: proc(
 		signalSemaphoreInfoCount = u32(len(signal_infos)),
 		pSignalSemaphoreInfos    = raw_data(signal_infos[:]),
 	}
-	vk_check(vk.QueueSubmit2(q.queue, 1, &submit_info, 0), "vkQueueSubmit2", 0, loc) or_return
+	vk_check(vk.QueueSubmit2(q.queue, 1, &submit_info, fence), "vkQueueSubmit2", 0, loc) or_return
 	for cmd in desc.commands {
 		cmd.submitted = true
 	}

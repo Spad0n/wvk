@@ -78,7 +78,7 @@ set_present_mode :: proc(device: ^Device, mode: Present_Mode, loc := #caller_loc
 		return nil
 	}
 
-	if swapchain.handle != 0 && !swapchain.recreate_required {
+	if device.swapchain_maintenance && swapchain.handle != 0 && !swapchain.recreate_required {
 		for compat in swapchain.compatible_present_modes {
 			if compat == vk_mode {
 				swapchain.present_mode = vk_mode

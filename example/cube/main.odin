@@ -212,8 +212,9 @@ main :: proc() {
 	defer gpu.destroy_device(device)
 
 	caps := gpu.get_device_caps(device)
-	fmt.printfln("Using %s (dedicated_compute=%v, dedicated_transfer=%v, present_modes=%v)",
-		caps.device_name, caps.has_dedicated_compute_queue, caps.has_dedicated_transfer_queue, gpu.get_supported_present_modes(device))
+	fmt.printfln("Using %s (unified_layouts=%v, swapchain_maint=%v, compute=%v, transfer=%v, present_modes=%v)",
+		caps.device_name, caps.unified_image_layouts, caps.has_swapchain_maintenance,
+		caps.has_dedicated_compute_queue, caps.has_dedicated_transfer_queue, gpu.get_supported_present_modes(device))
 
 	cube_pso, pso_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(CUBE_SPV_VERT_WORDS), entry_point = "vertexMain"},

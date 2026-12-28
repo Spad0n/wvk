@@ -119,6 +119,10 @@ test_device_caps_and_memory_types :: proc(t: ^testing.T) {
 	when WVK_DISABLE_DEVICE_ADDRESS_COMMANDS {
 		testing.expect(t, device.buffer_map != nil, "WVK_DISABLE_DEVICE_ADDRESS_COMMANDS should force Buffer_Address_Map fallback")
 	}
+	when WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS {
+		testing.expect(t, !caps.unified_image_layouts, "WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS should disable unified_image_layouts")
+	}
+	testing.expect(t, !caps.has_swapchain_maintenance, "headless device should report has_swapchain_maintenance == false")
 	when WVK_DISABLE_MULTI_QUEUE {
 		testing.expect(t, !caps.has_dedicated_compute_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated compute queue")
 		testing.expect(t, !caps.has_dedicated_transfer_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated transfer queue")

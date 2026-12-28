@@ -516,6 +516,9 @@ Device_Caps :: struct {
 	draw_indirect_count:                bool, // Optional Vulkan 1.2 core: check before `draw_*_indirect_count`.
 	depth_clamp:                        bool, // Optional Vulkan 1.0 core: check before `Rasterization_State.depth_clamp`.
 	fill_mode_non_solid:                bool, // Optional Vulkan 1.0 core: check before `Fill_Mode.Wireframe`.
+	storage_push_constant16:            bool, // Optional Vulkan 1.1 core: 16-bit push constant storage (not required for 64-bit BDA roots).
+	unified_image_layouts:              bool, // `true` when `VK_KHR_unified_image_layouts` is enabled.
+	has_swapchain_maintenance:          bool, // `true` when `VK_KHR/EXT_swapchain_maintenance1` is enabled.
 }
 
 // Swapchain presentation color space.
@@ -944,6 +947,7 @@ Device :: struct {
 	format_features:                   [FORMAT_COUNT]vk.FormatFeatureFlags2,
 	texture_compression_etc2:          bool,
 	swapchain_color_space_enabled:     bool,
+	swapchain_maintenance:             bool,
 	presentation_retirement:           vk.Semaphore,
 	presentation_retirement_value:     u64,
 	completed_presentation_retirement: u64,
