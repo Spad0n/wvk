@@ -350,6 +350,26 @@ to_vk_format :: proc "contextless" (format: Format) -> vk.Format {
 	return .UNDEFINED
 }
 
+srgb_view_pair :: proc "contextless" (format: Format) -> Format {
+	#partial switch format {
+	case .R8_Srgb:        return .R8_Unorm
+	case .R8_Unorm:       return .R8_Srgb
+	case .Rg8_Srgb:       return .Rg8_Unorm
+	case .Rg8_Unorm:      return .Rg8_Srgb
+	case .Rgba8_Srgb:     return .Rgba8_Unorm
+	case .Rgba8_Unorm:    return .Rgba8_Srgb
+	case .Bgra8_Srgb:     return .Bgra8_Unorm
+	case .Bgra8_Unorm:    return .Bgra8_Srgb
+	case .Astc_4x4_Srgb:  return .Astc_4x4_Unorm
+	case .Astc_4x4_Unorm: return .Astc_4x4_Srgb
+	case .Bc3_Srgb:       return .Bc3_Unorm
+	case .Bc3_Unorm:      return .Bc3_Srgb
+	case .Bc7_Srgb:       return .Bc7_Unorm
+	case .Bc7_Unorm:      return .Bc7_Srgb
+	}
+	return .Undefined
+}
+
 compatible_view_formats :: proc "contextless" (image_format, view_format: Format) -> bool {
 	if image_format == view_format do return true
 	image := get_texture_format_info(image_format)
@@ -1930,16 +1950,21 @@ prepare_texture :: proc(device: ^Device, desc: Texture_Desc, output: ^Prepared_T
 	format := to_vk_format(desc_format)
 	sampled_features := required_format_features({.Sampled})
 	storage_features := required_format_features({.Storage})
+	color_features   := required_format_features({.Color_Attachment})
 	append(&output.view_formats, format)
-	if desc.mutable_format {
+	if desc.mutable_format || desc.srgb_views {
 		for view_format in Format {
 			if view_format == .Undefined || view_format == desc_format || !compatible_view_formats(desc_format, view_format) {
+				continue
+			}
+			if !desc.mutable_format && view_format != srgb_view_pair(desc_format) {
 				continue
 			}
 			view_features := device.format_features[view_format]
 			sampled := (.Sampled in desc_usage) && (view_features & sampled_features) == sampled_features
 			storage := (.Storage in desc_usage) && (view_features & storage_features) == storage_features
-			if !sampled && !storage do continue
+			color   := (.Color_Attachment in desc_usage) && (view_features & color_features) == color_features
+			if !sampled && !storage && !color do continue
 			append(&output.view_formats, to_vk_format(view_format))
 		}
 	}

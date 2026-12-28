@@ -2117,3 +2117,106 @@ test_barrier_batching_and_texture_aliasing :: proc(t: ^testing.T) {
 	}
 }
 
+@(test)
+test_srgb_views_and_render_view_format :: proc(t: ^testing.T) {
+	device, err := create_device()
+	if !expect_ok(t, err, "create_device") do return
+	defer destroy_device(device)
+
+	tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+	if !expect_ok(t, th_err, "create_texture_heap") do return
+	defer destroy_texture_heap(tex_heap)
+
+	usage := Texture_Usage{.Sampled, .Color_Attachment, .Transfer_Source}
+	if supports_texture_format(device, .Rgba8_Unorm, usage + {.Storage}) {
+		// Combining .Storage + .Color_Attachment with an sRGB render view requires VkImageViewUsageCreateInfo.
+		usage += {.Storage}
+	}
+
+	tex, tex_err := create_texture(device, {
+		extent     = {4, 4, 1},
+		format     = .Rgba8_Unorm,
+		srgb_views = true,
+		usage      = usage,
+	}, tex_heap, 0)
+	if !expect_ok(t, tex_err, "create_texture (srgb_views)") do return
+	defer destroy_texture(tex)
+
+	srgb_view, sv_err := create_render_view(tex, {format = .Rgba8_Srgb})
+	if !expect_ok(t, sv_err, "create_render_view (.Rgba8_Srgb)") do return
+	defer destroy_render_view(srgb_view)
+
+	unorm_view, uv_err := create_render_view(tex)
+	if !expect_ok(t, uv_err, "create_render_view (default .Rgba8_Unorm)") do return
+	defer destroy_render_view(unorm_view)
+
+	readback, rh_err := create_gpu_heap(device, 4096, .Readback)
+	if !expect_ok(t, rh_err, "create_gpu_heap (readback)") do return
+	defer destroy_gpu_heap(readback)
+
+	rb_bump := Bump_Allocator{range = readback.range}
+	srgb_px, sp_err := bump_allocate(&rb_bump, [4]u8, 16)
+	if !expect_ok(t, sp_err, "bump_allocate (srgb_px)") do return
+	unorm_px, up_err := bump_allocate(&rb_bump, [4]u8, 16)
+	if !expect_ok(t, up_err, "bump_allocate (unorm_px)") do return
+
+	pool, pool_err := create_command_pool(device, .Main)
+	if !expect_ok(t, pool_err, "create_command_pool") do return
+	defer destroy_command_pool(pool)
+	timeline, tl_err := create_timeline_semaphore(device)
+	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
+	defer destroy_timeline_semaphore(timeline)
+
+	cmd, cmd_err := begin_commands(pool)
+	if !expect_ok(t, cmd_err, "begin_commands") do return
+
+	initialize_texture(cmd, tex)
+
+	// Pass 1: clear linear {0.5, 0.25, 0.0, 1.0} through sRGB view -> GPU encodes sRGB (~188, ~137, 0, 255).
+	begin_render_pass(cmd, {
+		colors = {{
+			render_view = srgb_view,
+			load        = .Clear,
+			store       = .Store,
+			clear       = {0.5, 0.25, 0.0, 1.0},
+		}},
+	})
+	end_render_pass(cmd)
+	barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+	copy_texture_to_memory(cmd, tex, srgb_px)
+
+	// Pass 2: clear linear {0.5, 0.25, 0.0, 1.0} through UNORM view -> raw bytes (~128, ~64, 0, 255).
+	barrier(cmd, {.Transfer}, {.Transfer_Read}, {.Color_Output}, {.Color_Write})
+	begin_render_pass(cmd, {
+		colors = {{
+			render_view = unorm_view,
+			load        = .Clear,
+			store       = .Store,
+			clear       = {0.5, 0.25, 0.0, 1.0},
+		}},
+	})
+	end_render_pass(cmd)
+	barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+	copy_texture_to_memory(cmd, tex, unorm_px)
+	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	if !expect_ok(t, end_commands(cmd), "end_commands") do return
+
+	pt := Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+	if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+
+	// Expected sRGB encoding of (0.5, 0.25, 0.0, 1.0) is (~188, ~137, 0, 255).
+	for px in srgb_px.cpu {
+		testing.expect(t, abs(int(px.r) - 188) <= 2, fmt.tprintf("expected sRGB R ~188, got %d", px.r))
+		testing.expect(t, abs(int(px.g) - 137) <= 2, fmt.tprintf("expected sRGB G ~137, got %d", px.g))
+		testing.expect_value(t, px.b, u8(0))
+		testing.expect_value(t, px.a, u8(255))
+	}
+	// Expected UNORM encoding of (0.5, 0.25, 0.0, 1.0) is (~128, ~64, 0, 255).
+	for px in unorm_px.cpu {
+		testing.expect(t, abs(int(px.r) - 128) <= 1, fmt.tprintf("expected UNORM R ~128, got %d", px.r))
+		testing.expect(t, abs(int(px.g) - 64) <= 1, fmt.tprintf("expected UNORM G ~64, got %d", px.g))
+		testing.expect_value(t, px.b, u8(0))
+		testing.expect_value(t, px.a, u8(255))
+	}
+}

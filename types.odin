@@ -640,12 +640,14 @@ Texture_Desc :: struct {
 	mip_levels:     u32,
 	layer_count:    u32,
 	format:         Format,
-	mutable_format: bool,
+	mutable_format: bool, // Allow all format-compatible views (may disable hardware color compression on some GPUs).
+	srgb_views:     bool, // Allow only the paired sRGB/UNORM view format (preserves hardware color compression).
 	usage:          Texture_Usage,
 }
 
-// Selects the mip level and physical array/cube slice for `create_render_view`.
+// Selects the format override, mip level, and physical array/cube slice for `create_render_view`.
 Render_View_Desc :: struct {
+	format:    Format, // `.Undefined` (0) inherits `texture.format`.
 	mip_level: u32,
 	slice:     u32,
 }

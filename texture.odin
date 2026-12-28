@@ -147,11 +147,17 @@ create_render_view :: proc(
 	result.width  = width
 	result.height = height
 
+	view_usage := vk.ImageViewUsageCreateInfo {
+		sType = .IMAGE_VIEW_USAGE_CREATE_INFO,
+		usage = {.COLOR_ATTACHMENT} if image_aspects(texture.format) == {.COLOR} else {.DEPTH_STENCIL_ATTACHMENT},
+	}
+	view_format := texture.format if desc.format == .Undefined else desc.format
 	view_info := vk.ImageViewCreateInfo {
 		sType    = .IMAGE_VIEW_CREATE_INFO,
+		pNext    = &view_usage,
 		image    = texture.image,
 		viewType = .D2,
-		format   = to_vk_format(texture.format),
+		format   = to_vk_format(view_format),
 		subresourceRange = {
 			aspectMask     = image_aspects(texture.format),
 			baseMipLevel   = desc.mip_level,
