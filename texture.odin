@@ -76,6 +76,7 @@ create_texture :: proc(
 	result.width       = texture.image_info.extent.width
 	result.height      = texture.image_info.extent.height
 	result.depth       = texture.image_info.extent.depth
+	result.mip_levels  = texture.image_info.mipLevels
 	result.layer_count = texture.image_info.arrayLayers
 	result.type        = desc.type
 	result.format      = desc.format if desc.format != .Undefined else .Rgba8_Unorm

@@ -903,6 +903,7 @@ Texture :: struct {
 	width:       u32,
 	height:      u32,
 	depth:       u32,
+	mip_levels:  u32,
 	layer_count: u32,
 	type:        Texture_Type,
 	format:      Format,
