@@ -16,7 +16,7 @@ or a higher-level allocator (`Bump_Allocator` / `Heap_Allocator`).
 */
 create_gpu_heap :: proc(
 	device: ^Device,
-	byte_count: u64,
+	#any_int byte_count: u64,
 	memory: Memory_Type = .Cpu_Visible,
 	loc := #caller_location,
 ) -> (res: Gpu_Heap, err: Error) {
