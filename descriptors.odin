@@ -1,7 +1,7 @@
 package wvk
 
-import "base:intrinsics"
 import "core:mem"
+import "core:sync"
 import vk "vendor:vulkan"
 
 // -----------------------------------------------------------------------------
@@ -13,7 +13,7 @@ import vk "vendor:vulkan"
 @(private = "file")
 release_descriptor_object :: proc(device: ^Device, object: ^Descriptor_Object, loc := #caller_location) {
 	if object == nil do return
-	if intrinsics.atomic_sub(&object.references, 1) > 1 do return
+	if sync.atomic_sub_explicit(&object.references, 1, .Acq_Rel) > 1 do return
 	if object.view != 0 do vk.DestroyImageView(device.device, object.view, nil)
 	if object.sampler != 0 do vk.DestroySampler(device.device, object.sampler, nil)
 	free(object, device.allocator, loc)
@@ -28,7 +28,7 @@ copy_descriptor_objects :: proc(
 ) {
 	for obj in source {
 		if obj != nil {
-			intrinsics.atomic_add(&obj.references, 1)
+			sync.atomic_add_explicit(&obj.references, 1, .Relaxed)
 		}
 	}
 	for obj in destination {
@@ -330,10 +330,13 @@ write_texture_descriptor :: proc(
 		type  = .SAMPLED_IMAGE if type == .Sampled else .STORAGE_IMAGE,
 		data  = {pImage = &image_descriptor},
 	}
-	mem.zero(slot_ptr, int(stride))
+	image_size := u64(device.heap_properties.imageDescriptorSize)
+	if stride > image_size {
+		mem.zero(rawptr(uintptr(slot_ptr) + uintptr(image_size)), int(stride - image_size))
+	}
 	destination := vk.HostAddressRangeEXT {
 		address = slot_ptr,
-		size    = int(device.heap_properties.imageDescriptorSize),
+		size    = int(image_size),
 	}
 	vk_check(vk.WriteResourceDescriptorsEXT(device.device, 1, &descriptor_info, &destination), "vkWriteResourceDescriptorsEXT", 0, loc) or_return
 	mem.copy_non_overlapping(

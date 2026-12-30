@@ -2584,7 +2584,7 @@ submit_commands :: proc(
 		}
 		if cmd.has_epilogue do command_count += 1
 	}
-	resize(&q.command_submit_infos, command_count, loc) or_return
+	non_zero_resize(&q.command_submit_infos, command_count, loc) or_return
 	for index := 0; index < len(desc.commands); index += 1 {
 		commands := desc.commands[index]
 		q.command_submit_infos[index] = {
@@ -2606,7 +2606,7 @@ submit_commands :: proc(
 		}
 	}
 	wait_count := len(desc.waits) + (1 if wait_semaphore != 0 else 0)
-	resize(&q.wait_submit_infos, wait_count, loc) or_return
+	non_zero_resize(&q.wait_submit_infos, wait_count, loc) or_return
 	for index := 0; index < len(desc.waits); index += 1 {
 		point := desc.waits[index]
 		assert(point.semaphore != nil, "submit wait timeline semaphore must not be nil", loc)
