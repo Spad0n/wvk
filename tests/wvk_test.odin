@@ -1,3 +1,4 @@
+#+test
 package wvk_tests
 
 import "base:intrinsics"
@@ -2571,7 +2572,7 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 		mem.set(readback.range.cpu, 0xa5, READBACK_BYTES)
 		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands (readback)") do return false
-		gpu.copy_memory_raw(cmd, gpu_buf.range.gpu, {
+		gpu.copy_memory(cmd, gpu_buf.range.gpu, {
 			ptr  = rawptr(uintptr(readback.range.gpu.ptr) + GUARD_BYTES),
 			size = BUFFER_BYTES,
 		}, BUFFER_BYTES)
@@ -2827,7 +2828,7 @@ test_upload_queue_reclaim_operation_limit_timestamps_and_handoff :: proc(t: ^tes
 		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands (op_limit rb)") do return
 		copy_bytes := u64(gpu.UPLOAD_QUEUE_OPERATION_LIMIT + 1) * size_of(u32)
-		gpu.copy_memory_raw(cmd, gpu_buf.range.gpu, readback.range.gpu, copy_bytes)
+		gpu.copy_memory(cmd, gpu_buf.range.gpu, readback.range.gpu, copy_bytes)
 		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
 		if !expect_ok(t, gpu.end_commands(cmd), "end_commands (op_limit rb)") do return
 		tl_val += 1
@@ -3130,7 +3131,7 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 		if !expect_ok(t, rc_err, "begin_commands (cross-queue rb)") do return
 		rb_vals := gpu.mem_as_slice(readback.range, u32, len(values), 0)
 		rb_px   := gpu.mem_as_slice(readback.range, [4]u8, PIXEL_COUNT, 1024)
-		gpu.copy_memory_raw(rb_cmd, gpu_buf.range.gpu, rb_vals.gpu, u64(len(expected_bytes)))
+		gpu.copy_memory(rb_cmd, gpu_buf.range.gpu, rb_vals.gpu, u64(len(expected_bytes)))
 		gpu.copy_texture_to_memory(rb_cmd, storage_tex, rb_px.gpu)
 		gpu.barrier(rb_cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
 		if !expect_ok(t, gpu.end_commands(rb_cmd), "end_commands (cross-queue rb)") do return

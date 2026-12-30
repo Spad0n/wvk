@@ -16,7 +16,7 @@ Placed_Texture :: struct {
 
 /*
 Reusable suballocator placing textures inside a `Texture_Heap` with automatic offset alignment
-and coalescing of freed ranges (backed by the shared `Range_Allocator` in `heap_allocator.odin`).
+and coalescing of freed ranges (backed by `Range_Allocator` in `range_allocator.odin`).
 
 Not thread-safe: externally synchronize calls to `texture_allocate`, `texture_free`, and
 `texture_allocator_destroy`. Always call `texture_allocator_destroy` when finished to release
@@ -45,11 +45,7 @@ texture_allocator_init :: proc(
 	assert(heap.owner != nil, "texture_allocator_init called with an empty Texture_Heap", loc)
 	assert(heap.owner.state == device, "texture_allocator_init Texture_Heap belongs to a different device", loc)
 	ranges := range_allocator_init(heap.size, max_textures, get_device_caps(device, loc).texture_heap_alignment, allocator, loc) or_return
-	return Texture_Allocator{
-		device = device,
-		heap   = heap,
-		ranges = ranges,
-	}, nil
+	return {device = device, heap = heap, ranges = ranges}, nil
 }
 
 /*
@@ -71,42 +67,22 @@ Automatically handles textures whose alignment requirement exceeds `texture_heap
 over-allocating the alignment padding inside the range block (reclaimed completely on `texture_free`).
 Remember to call `initialize_texture(cmd, placed.texture)` before first GPU use.
 */
-texture_allocate :: proc(
-	alloc: ^Texture_Allocator,
-	desc: Texture_Desc,
-	loc := #caller_location,
-) -> (placed: Placed_Texture, err: Error) {
+texture_allocate :: proc(alloc: ^Texture_Allocator, desc: Texture_Desc, loc := #caller_location) -> (placed: Placed_Texture, err: Error) {
 	assert(alloc != nil && alloc.device != nil, "texture_allocate called on an uninitialized Texture_Allocator", loc)
-	requirements := get_texture_size_align(alloc.device, desc, loc) or_return
-	if requirements.size == 0 {
-		return {}, alloc_err(.Zero_Size, 0, loc)
-	}
+	req := get_texture_size_align(alloc.device, desc, loc) or_return
+	if req.size == 0 do return {}, alloc_err(.Zero_Size, 0, loc)
 
-	extra: u64 = 0
-	if requirements.align > alloc.ranges.element_size {
-		extra = requirements.align - alloc.ranges.element_size
-	}
-	if requirements.size > max(u64) - extra {
-		return {}, alloc_err(.Out_Of_Space, max(u64), loc)
-	}
-	alloc_size := requirements.size + extra
+	extra := (req.align - alloc.ranges.element_size) if req.align > alloc.ranges.element_size else 0
+	if req.size > max(u64) - extra do return {}, alloc_err(.Out_Of_Space, max(u64), loc)
+	alloc_size := req.size + extra
 
 	range := range_allocator_allocate(&alloc.ranges, alloc_size, loc)
-	if range.offset == RANGE_UNUSED_NODE {
-		return {}, alloc_err(.Out_Of_Space, alloc_size, loc)
-	}
+	if range.offset == RANGE_UNUSED_NODE do return {}, alloc_err(.Out_Of_Space, alloc_size, loc)
+	defer if err != nil do range_allocator_free(&alloc.ranges, range.token, loc)
 
-	base_offset := u64(range.offset) * alloc.ranges.element_size
-	placed_offset := align_up(base_offset, max(requirements.align, 1), loc)
-	texture, tex_err := create_texture(alloc.device, desc, alloc.heap, placed_offset, loc)
-	if tex_err != nil {
-		range_allocator_free(&alloc.ranges, range.token, loc)
-		return {}, tex_err
-	}
-	return Placed_Texture{
-		texture = texture,
-		token   = range.token,
-	}, nil
+	placed_offset := align_up(u64(range.offset) * alloc.ranges.element_size, max(req.align, 1), loc)
+	texture := create_texture(alloc.device, desc, alloc.heap, placed_offset, loc) or_return
+	return {texture = texture, token = range.token}, nil
 }
 
 /*
@@ -116,9 +92,7 @@ Safe to call on an empty `Placed_Texture{}` (`placed.texture == nil`). Call only
 render views and GPU submissions referencing `placed.texture` have completed.
 */
 texture_free :: proc(alloc: ^Texture_Allocator, placed: ^Placed_Texture, loc := #caller_location) {
-	if placed == nil || placed.texture == nil {
-		return
-	}
+	if placed == nil || placed.texture == nil do return
 	assert(alloc != nil, "texture_free called on a null Texture_Allocator", loc)
 	range_allocator_free(&alloc.ranges, placed.token, loc)
 	destroy_texture(placed.texture, loc)

@@ -17,65 +17,62 @@ Bump_Allocator :: struct {
 	offset: u64,     // Current byte offset into `range`.
 }
 
-/*
-Suballocates `byte_size` raw bytes (16-byte aligned) from `alloc`, returning a `Mem_Ptr`.
-
-Returns `Allocation_Error{.Zero_Size}` if `byte_size == 0`, or `Allocation_Error{.Out_Of_Space}`
-if the remaining space in `alloc.range` is insufficient.
-Not thread-safe: use `bump_allocate_atomic` when multiple threads share one allocator.
-*/
-bump_allocate_bytes :: proc(
+@(private = "file")
+bump_alloc_bytes_impl :: proc(
 	alloc: ^Bump_Allocator,
 	#any_int byte_size: u64,
+	$ATOMIC: bool,
 	loc := #caller_location,
 ) -> (res: Mem_Ptr, err: Error) {
 	assert(alloc != nil, "bump_allocate called with a null Bump_Allocator", loc)
-	if byte_size == 0 {
-		return {}, alloc_err(.Zero_Size, 0, loc)
-	}
-	assert(alloc.offset <= alloc.range.size, "Bump_Allocator offset exceeds range size", loc)
-	remaining := alloc.range.size - alloc.offset
-	if byte_size > remaining {
-		return {}, alloc_err(.Out_Of_Space, byte_size, loc)
-	}
-
-	allocation_offset := alloc.offset
+	if byte_size == 0 do return {}, alloc_err(.Zero_Size, 0, loc)
 	aligned_size := (byte_size + BUMP_ALLOCATOR_ALIGNMENT - 1) & ~u64(BUMP_ALLOCATOR_ALIGNMENT - 1)
-	alloc.offset = allocation_offset + min(aligned_size, remaining)
-	return mem_subrange(alloc.range, allocation_offset, byte_size, loc), nil
+	when ATOMIC {
+		offset := sync.atomic_load_explicit(&alloc.offset, .Relaxed)
+		for {
+			remaining := alloc.range.size - offset
+			if byte_size > remaining do return {}, alloc_err(.Out_Of_Space, byte_size, loc)
+			next := offset + min(aligned_size, remaining)
+			if prev, ok := sync.atomic_compare_exchange_weak_explicit(&alloc.offset, offset, next, .Relaxed, .Relaxed); ok {
+				return mem_subrange(alloc.range, offset, byte_size, loc), nil
+			} else {
+				offset = prev
+			}
+		}
+	} else {
+		assert(alloc.offset <= alloc.range.size, "Bump_Allocator offset exceeds range size", loc)
+		remaining := alloc.range.size - alloc.offset
+		if byte_size > remaining do return {}, alloc_err(.Out_Of_Space, byte_size, loc)
+		offset := alloc.offset
+		alloc.offset = offset + min(aligned_size, remaining)
+		return mem_subrange(alloc.range, offset, byte_size, loc), nil
+	}
 }
 
-// Suballocates a single 16-byte-aligned `Ptr(T)` from `alloc`.
-bump_allocate_ptr :: proc(
-	alloc: ^Bump_Allocator,
-	$T: typeid,
-	loc := #caller_location,
-) -> (res: Ptr(T), err: Error) {
-	#assert(size_of(T) > 0)
-	#assert(align_of(T) <= BUMP_ALLOCATOR_ALIGNMENT)
-	raw := bump_allocate_bytes(alloc, u64(size_of(T)), loc) or_return
+@(private = "file")
+bump_alloc_ptr_impl :: proc(alloc: ^Bump_Allocator, $T: typeid, $ATOMIC: bool, loc := #caller_location) -> (res: Ptr(T), err: Error) {
+	#assert(size_of(T) > 0 && align_of(T) <= BUMP_ALLOCATOR_ALIGNMENT)
+	raw := bump_alloc_bytes_impl(alloc, u64(size_of(T)), ATOMIC, loc) or_return
 	return mem_as_ptr(raw, T, 0, loc), nil
 }
 
-// Suballocates a 16-byte-aligned `Slice(T)` of `count` elements from `alloc`.
-bump_allocate_slice :: proc(
-	alloc: ^Bump_Allocator,
-	$T: typeid,
-	#any_int count: u64,
-	loc := #caller_location,
-) -> (res: Slice(T), err: Error) {
-	#assert(size_of(T) > 0)
-	#assert(align_of(T) <= BUMP_ALLOCATOR_ALIGNMENT)
-	if count == 0 {
-		return {}, alloc_err(.Zero_Size, 0, loc)
-	}
+@(private = "file")
+bump_alloc_slice_impl :: proc(alloc: ^Bump_Allocator, $T: typeid, #any_int count: u64, $ATOMIC: bool, loc := #caller_location) -> (res: Slice(T), err: Error) {
+	#assert(size_of(T) > 0 && align_of(T) <= BUMP_ALLOCATOR_ALIGNMENT)
+	if count == 0 do return {}, alloc_err(.Zero_Size, 0, loc)
 	el_size := u64(size_of(T))
-	if count > max(u64) / el_size {
-		return {}, alloc_err(.Out_Of_Space, max(u64), loc)
-	}
-	raw := bump_allocate_bytes(alloc, count * el_size, loc) or_return
+	if count > max(u64) / el_size do return {}, alloc_err(.Out_Of_Space, max(u64), loc)
+	raw := bump_alloc_bytes_impl(alloc, count * el_size, ATOMIC, loc) or_return
 	return mem_as_slice(raw, T, count, 0, loc), nil
 }
+
+@(private = "file") bump_allocate_bytes        :: proc(a: ^Bump_Allocator, #any_int n: u64, loc := #caller_location) -> (Mem_Ptr, Error)  { return bump_alloc_bytes_impl(a, n, false, loc) }
+@(private = "file") bump_allocate_ptr          :: proc(a: ^Bump_Allocator, $T: typeid, loc := #caller_location) -> (Ptr(T), Error)        { return bump_alloc_ptr_impl(a, T, false, loc) }
+@(private = "file") bump_allocate_slice        :: proc(a: ^Bump_Allocator, $T: typeid, #any_int n: u64, loc := #caller_location) -> (Slice(T), Error) { return bump_alloc_slice_impl(a, T, n, false, loc) }
+
+@(private = "file") bump_allocate_bytes_atomic :: proc(a: ^Bump_Allocator, #any_int n: u64, loc := #caller_location) -> (Mem_Ptr, Error)  { return bump_alloc_bytes_impl(a, n, true, loc) }
+@(private = "file") bump_allocate_ptr_atomic   :: proc(a: ^Bump_Allocator, $T: typeid, loc := #caller_location) -> (Ptr(T), Error)        { return bump_alloc_ptr_impl(a, T, true, loc) }
+@(private = "file") bump_allocate_slice_atomic :: proc(a: ^Bump_Allocator, $T: typeid, #any_int n: u64, loc := #caller_location) -> (Slice(T), Error) { return bump_alloc_slice_impl(a, T, n, true, loc) }
 
 /*
 Suballocates from `alloc`, accepting:
@@ -87,79 +84,6 @@ bump_allocate :: proc {
 	bump_allocate_bytes,
 	bump_allocate_ptr,
 	bump_allocate_slice,
-}
-
-/*
-Lock-free, relaxed-atomic variant of `bump_allocate_bytes` safe to call concurrently from multiple
-worker threads sharing `alloc`.
-
-Workers can reserve large `Mem_Ptr` chunks atomically and run a thread-local `Bump_Allocator` over
-each chunk. Must not overlap non-atomic `bump_allocate` or `bump_reset` on the same `alloc`.
-*/
-bump_allocate_bytes_atomic :: proc(
-	alloc: ^Bump_Allocator,
-	#any_int byte_size: u64,
-	loc := #caller_location,
-) -> (res: Mem_Ptr, err: Error) {
-	assert(alloc != nil, "bump_allocate_atomic called with a null Bump_Allocator", loc)
-	if byte_size == 0 {
-		return {}, alloc_err(.Zero_Size, 0, loc)
-	}
-
-	allocation_offset := sync.atomic_load_explicit(&alloc.offset, .Relaxed)
-	for {
-		remaining := alloc.range.size - allocation_offset
-		if byte_size > remaining {
-			return {}, alloc_err(.Out_Of_Space, byte_size, loc)
-		}
-
-		aligned_size := (byte_size + BUMP_ALLOCATOR_ALIGNMENT - 1) & ~u64(BUMP_ALLOCATOR_ALIGNMENT - 1)
-		next_offset := allocation_offset + min(aligned_size, remaining)
-
-		if prev, ok := sync.atomic_compare_exchange_weak_explicit(
-			&alloc.offset,
-			allocation_offset,
-			next_offset,
-			.Relaxed,
-			.Relaxed,
-		); ok {
-			return mem_subrange(alloc.range, allocation_offset, byte_size, loc), nil
-		} else {
-			allocation_offset = prev
-		}
-	}
-}
-
-// Lock-free atomic variant of `bump_allocate_ptr`.
-bump_allocate_ptr_atomic :: proc(
-	alloc: ^Bump_Allocator,
-	$T: typeid,
-	loc := #caller_location,
-) -> (res: Ptr(T), err: Error) {
-	#assert(size_of(T) > 0)
-	#assert(align_of(T) <= BUMP_ALLOCATOR_ALIGNMENT)
-	raw := bump_allocate_bytes_atomic(alloc, u64(size_of(T)), loc) or_return
-	return mem_as_ptr(raw, T, 0, loc), nil
-}
-
-// Lock-free atomic variant of `bump_allocate_slice`.
-bump_allocate_slice_atomic :: proc(
-	alloc: ^Bump_Allocator,
-	$T: typeid,
-	#any_int count: u64,
-	loc := #caller_location,
-) -> (res: Slice(T), err: Error) {
-	#assert(size_of(T) > 0)
-	#assert(align_of(T) <= BUMP_ALLOCATOR_ALIGNMENT)
-	if count == 0 {
-		return {}, alloc_err(.Zero_Size, 0, loc)
-	}
-	el_size := u64(size_of(T))
-	if count > max(u64) / el_size {
-		return {}, alloc_err(.Out_Of_Space, max(u64), loc)
-	}
-	raw := bump_allocate_bytes_atomic(alloc, count * el_size, loc) or_return
-	return mem_as_slice(raw, T, count, 0, loc), nil
 }
 
 /*

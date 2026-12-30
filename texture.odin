@@ -3,33 +3,131 @@ package wvk
 import vk "vendor:vulkan"
 
 // -----------------------------------------------------------------------------
+// Texture & Render View Types
+// -----------------------------------------------------------------------------
+
+// Memory placement size and alignment (in bytes) returned by `get_texture_size_align`.
+Size_Align :: struct {
+	size:  u64,
+	align: u64,
+}
+
+/*
+An opaque GPU-only image memory block returned by `create_texture_heap`.
+
+Copies alias the same allocation; pass one unchanged copy to `destroy_texture_heap` exactly once.
+*/
+Texture_Heap :: struct {
+	size:  u64,
+	owner: ^Texture_Heap_Owner,
+}
+
+// Dimensionality of a `Texture`. `.Two_D == 0` so zero-initialized `Texture_Desc` is 2D.
+Texture_Type :: enum u8 {
+	Two_D = 0,
+	One_D,
+	Three_D,
+	Cube,
+	Two_D_Array,
+	Cube_Array,
+}
+
+// Individual usage bits combined into the `Texture_Usage` bit_set.
+Texture_Usage_Flag :: enum u32 {
+	Sampled                  = 0,
+	Storage                  = 1,
+	Color_Attachment         = 2,
+	Depth_Stencil_Attachment = 3,
+	Transfer_Source          = 4,
+	Transfer_Destination     = 5,
+}
+// Bit set of allowed operations on a `Texture`. An empty `{}` in `Texture_Desc` defaults to `{.Sampled}`.
+Texture_Usage :: distinct bit_set[Texture_Usage_Flag; u32]
+
+// Aspect selection for `Texture_Descriptor_Desc` and `Texture_To_Texture_Copy_Desc`.
+Texture_Aspect :: enum u8 {
+	Automatic,
+	Color,
+	Depth,
+	Stencil,
+}
+
+// Describes a placed texture for `get_texture_size_align` and `create_texture`.
+Texture_Desc :: struct {
+	type:           Texture_Type,
+	extent:         [3]u32,
+	mip_levels:     u32,
+	layer_count:    u32,
+	format:         Format,
+	mutable_format: bool, // Allow all format-compatible views (may disable hardware color compression on some GPUs).
+	srgb_views:     bool, // Allow only the paired sRGB/UNORM view format (preserves hardware color compression).
+	usage:          Texture_Usage,
+}
+
+// Selects the format override, mip level, and physical array/cube slice for `create_render_view`.
+Render_View_Desc :: struct {
+	format:    Format, // `.Undefined` (0) inherits `texture.format`.
+	mip_level: u32,
+	slice:     u32,
+}
+
+// Opaque placed texture handle created with `create_texture`.
+Texture :: struct {
+	state:                 ^Device,
+	image:                 vk.Image,
+	width:                 u32,
+	height:                u32,
+	depth:                 u32,
+	mip_levels:            u32,
+	layer_count:           u32,
+	type:                  Texture_Type,
+	format:                Format,
+	depth_only_attachment: bool,
+}
+
+// Opaque 2D render attachment view created with `create_render_view` or owned by a swapchain (`acquire`).
+Render_View :: struct {
+	state:                 ^Device,
+	view:                  vk.ImageView,
+	width:                 u32,
+	height:                u32,
+	swapchain_view:        bool,
+	depth_only_attachment: bool,
+}
+
+// -----------------------------------------------------------------------------
 // Texture Heaps, Placed Textures & Render Views
 // -----------------------------------------------------------------------------
 
-create_texture_heap :: proc(
+@(private = "file")
+validate_and_prepare_texture :: proc(
 	device: ^Device,
-	byte_count: u64,
+	desc: Texture_Desc,
+	out: ^Prepared_Texture,
 	loc := #caller_location,
-) -> (res: Texture_Heap, err: Error) {
-	assert(device != nil, "create_texture_heap called with a null device", loc)
-	if byte_count == 0 {
-		return {}, alloc_err(.Zero_Size, 0, loc)
+) -> (actual_format: Format, actual_usage: Texture_Usage, err: Error) {
+	actual_format = desc.format if desc.format != .Undefined else .Rgba8_Unorm
+	actual_usage  = desc.usage if desc.usage != {} else {.Sampled}
+	if !supports_texture_format(device, actual_format, actual_usage, loc) {
+		return {}, {}, unsupported_err(.Texture_Format_Unsupported, "texture format does not support requested usage on this GPU", loc)
 	}
+	prepare_texture(&device.format_features, device.queue_families[:], desc, out)
+	return
+}
+
+create_texture_heap :: proc(device: ^Device, byte_count: u64, loc := #caller_location) -> (res: Texture_Heap, err: Error) {
+	assert(device != nil, "create_texture_heap called with a null device", loc)
+	if byte_count == 0 do return {}, alloc_err(.Zero_Size, 0, loc)
 	owner := new(Texture_Heap_Owner, device.allocator, loc) or_return
+	defer if err != nil do free(owner, device.allocator, loc)
 	owner.state = device
-	allocate_info := vk.MemoryAllocateInfo {
+	alloc_info := vk.MemoryAllocateInfo{
 		sType           = .MEMORY_ALLOCATE_INFO,
 		allocationSize  = vk.DeviceSize(byte_count),
 		memoryTypeIndex = device.texture_memory_type,
 	}
-	if err := vk_check(vk.AllocateMemory(device.device, &allocate_info, nil, &owner.memory), "vkAllocateMemory (texture heap)", byte_count, loc); err != nil {
-		free(owner, device.allocator, loc)
-		return {}, err
-	}
-	return Texture_Heap{
-		size  = byte_count,
-		owner = owner,
-	}, nil
+	vk_check(vk.AllocateMemory(device.device, &alloc_info, nil, &owner.memory), "vkAllocateMemory (texture heap)", byte_count, loc) or_return
+	return {size = byte_count, owner = owner}, nil
 }
 
 destroy_texture_heap :: proc(heap: Texture_Heap, loc := #caller_location) {
@@ -41,28 +139,15 @@ destroy_texture_heap :: proc(heap: Texture_Heap, loc := #caller_location) {
 	free(heap.owner, allocator, loc)
 }
 
-get_texture_size_align :: proc(
-	device: ^Device,
-	desc: Texture_Desc,
-	loc := #caller_location,
-) -> (res: Size_Align, err: Error) {
+get_texture_size_align :: proc(device: ^Device, desc: Texture_Desc, loc := #caller_location) -> (res: Size_Align, err: Error) {
 	assert(device != nil, "get_texture_size_align called with a null device", loc)
-	actual_format := desc.format if desc.format != .Undefined else .Rgba8_Unorm
-	actual_usage  := desc.usage if desc.usage != {} else {.Sampled}
-	if !supports_texture_format(device, actual_format, actual_usage, loc) {
-		return {}, unsupported_err(.Texture_Format_Unsupported, "texture format does not support requested usage on this GPU", loc)
-	}
 	texture: Prepared_Texture
-	prepare_texture(device, desc, &texture)
-	supported := supports_image_create_info(device, &texture.image_info, nil, loc) or_return
-	if !supported {
+	validate_and_prepare_texture(device, desc, &texture, loc) or_return
+	if _, supported := supports_image_create_info(device.physical_device, &texture.image_info, loc) or_return; !supported {
 		return {}, unsupported_err(.Texture_Format_Unsupported, "GPU cannot create requested texture format, usage, or extent", loc)
 	}
-	requirements := image_memory_requirements(device, &texture.image_info)
-	return Size_Align{
-		size  = u64(requirements.size),
-		align = u64(requirements.alignment),
-	}, nil
+	req := image_memory_requirements(device.device, &texture.image_info)
+	return {size = u64(req.size), align = u64(req.alignment)}, nil
 }
 
 create_texture :: proc(
@@ -73,43 +158,35 @@ create_texture :: proc(
 	loc := #caller_location,
 ) -> (tex: ^Texture, err: Error) {
 	assert(device != nil && heap.owner != nil && heap.owner.state == device, "create_texture requires a valid device and matching Texture_Heap", loc)
-	actual_format := desc.format if desc.format != .Undefined else .Rgba8_Unorm
-	actual_usage  := desc.usage if desc.usage != {} else {.Sampled}
-	if !supports_texture_format(device, actual_format, actual_usage, loc) {
-		return nil, unsupported_err(.Texture_Format_Unsupported, "texture format does not support requested usage on this GPU", loc)
-	}
 	texture: Prepared_Texture
-	prepare_texture(device, desc, &texture)
+	actual_format, actual_usage := validate_and_prepare_texture(device, desc, &texture, loc) or_return
 
 	result := new(Texture, device.allocator, loc) or_return
-	result.state       = device
-	result.width       = texture.image_info.extent.width
-	result.height      = texture.image_info.extent.height
-	result.depth       = texture.image_info.extent.depth
-	result.mip_levels  = texture.image_info.mipLevels
-	result.layer_count = texture.image_info.arrayLayers
-	result.type                  = desc.type
-	result.format                = actual_format
-	result.depth_only_attachment = actual_usage == {.Depth_Stencil_Attachment}
-
-	if err := vk_check(vk.CreateImage(device.device, &texture.image_info, nil, &result.image), "vkCreateImage", 0, loc); err != nil {
+	defer if err != nil {
+		if result.image != 0 do vk.DestroyImage(device.device, result.image, nil)
 		free(result, device.allocator, loc)
-		return nil, err
 	}
+	result^ = {
+		state                 = device,
+		width                 = texture.image_info.extent.width,
+		height                = texture.image_info.extent.height,
+		depth                 = texture.image_info.extent.depth,
+		mip_levels            = texture.image_info.mipLevels,
+		layer_count           = texture.image_info.arrayLayers,
+		type                  = desc.type,
+		format                = actual_format,
+		depth_only_attachment = actual_usage == {.Depth_Stencil_Attachment},
+	}
+
+	vk_check(vk.CreateImage(device.device, &texture.image_info, nil, &result.image), "vkCreateImage", 0, loc) or_return
 	mem_req: vk.MemoryRequirements
 	vk.GetImageMemoryRequirements(device.device, result.image, &mem_req)
 	if (mem_req.memoryTypeBits & (1 << device.texture_memory_type)) == 0 ||
 	   (offset % u64(mem_req.alignment)) != 0 ||
 	   offset > heap.size || u64(mem_req.size) > heap.size - offset {
-		vk.DestroyImage(device.device, result.image, nil)
-		free(result, device.allocator, loc)
 		return nil, alloc_err(.Incompatible_Placement, u64(mem_req.size), loc)
 	}
-	if err := vk_check(vk.BindImageMemory(device.device, result.image, heap.owner.memory, vk.DeviceSize(offset)), "vkBindImageMemory", u64(mem_req.size), loc); err != nil {
-		vk.DestroyImage(device.device, result.image, nil)
-		free(result, device.allocator, loc)
-		return nil, err
-	}
+	vk_check(vk.BindImageMemory(device.device, result.image, heap.owner.memory, vk.DeviceSize(offset)), "vkBindImageMemory", u64(mem_req.size), loc) or_return
 	return result, nil
 }
 
@@ -129,14 +206,11 @@ initialize_texture :: proc(commands: ^Command_Buffer, texture: ^Texture, loc := 
 			loc,
 		)
 	}
-
 	// Metadata initialization can access aliased storage and must follow any pending memory dependency.
 	flush_barriers(commands, loc)
 	image_barrier := [1]vk.ImageMemoryBarrier2{{
 		sType               = .IMAGE_MEMORY_BARRIER_2,
-		// Chain after prior dependencies without re-flushing unrelated writes.
 		srcStageMask        = {.ALL_COMMANDS},
-		srcAccessMask       = {},
 		dstStageMask        = {.ALL_COMMANDS},
 		dstAccessMask       = {.MEMORY_READ, .MEMORY_WRITE},
 		oldLayout           = .UNDEFINED,
@@ -144,53 +218,36 @@ initialize_texture :: proc(commands: ^Command_Buffer, texture: ^Texture, loc := 
 		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		image               = texture.image,
-		subresourceRange = {
-			aspectMask = image_aspects(texture.format),
-			levelCount = vk.REMAINING_MIP_LEVELS,
-			layerCount = vk.REMAINING_ARRAY_LAYERS,
-		},
+		subresourceRange    = {aspectMask = image_aspects(texture.format), levelCount = vk.REMAINING_MIP_LEVELS, layerCount = vk.REMAINING_ARRAY_LAYERS},
 	}}
 	record_image_barriers(commands.command_buffer, image_barrier[:], loc)
 }
 
-create_render_view :: proc(
-	texture: ^Texture,
-	desc: Render_View_Desc = {},
-	loc := #caller_location,
-) -> (view: ^Render_View, err: Error) {
+create_render_view :: proc(texture: ^Texture, desc: Render_View_Desc = {}, loc := #caller_location) -> (view: ^Render_View, err: Error) {
 	assert(texture != nil && texture.state != nil, "create_render_view requires a valid texture", loc)
-
-	width := max(texture.width >> desc.mip_level, 1)
-	height := max(texture.height >> desc.mip_level, 1)
+	mip := mip_extent(texture.width, texture.height, texture.depth, desc.mip_level)
 	result := new(Render_View, texture.state.allocator, loc) or_return
-	result.state                 = texture.state
-	result.width                 = width
-	result.height                = height
-	result.depth_only_attachment = texture.depth_only_attachment
-
-	view_usage := vk.ImageViewUsageCreateInfo {
+	defer if err != nil do free(result, texture.state.allocator, loc)
+	result^ = {
+		state                 = texture.state,
+		width                 = mip.x,
+		height                = mip.y,
+		depth_only_attachment = texture.depth_only_attachment,
+	}
+	aspects := image_aspects(texture.format)
+	view_usage := vk.ImageViewUsageCreateInfo{
 		sType = .IMAGE_VIEW_USAGE_CREATE_INFO,
-		usage = {.COLOR_ATTACHMENT} if image_aspects(texture.format) == {.COLOR} else {.DEPTH_STENCIL_ATTACHMENT},
+		usage = {.COLOR_ATTACHMENT} if aspects == {.COLOR} else {.DEPTH_STENCIL_ATTACHMENT},
 	}
-	view_format := texture.format if desc.format == .Undefined else desc.format
-	view_info := vk.ImageViewCreateInfo {
-		sType    = .IMAGE_VIEW_CREATE_INFO,
-		pNext    = &view_usage,
-		image    = texture.image,
-		viewType = .D2,
-		format   = to_vk_format(view_format),
-		subresourceRange = {
-			aspectMask     = image_aspects(texture.format),
-			baseMipLevel   = desc.mip_level,
-			levelCount     = 1,
-			baseArrayLayer = desc.slice,
-			layerCount     = 1,
-		},
+	view_info := vk.ImageViewCreateInfo{
+		sType            = .IMAGE_VIEW_CREATE_INFO,
+		pNext            = &view_usage,
+		image            = texture.image,
+		viewType         = .D2,
+		format           = to_vk_format(texture.format if desc.format == .Undefined else desc.format),
+		subresourceRange = {aspectMask = aspects, baseMipLevel = desc.mip_level, levelCount = 1, baseArrayLayer = desc.slice, layerCount = 1},
 	}
-	if err := vk_check(vk.CreateImageView(texture.state.device, &view_info, nil, &result.view), "vkCreateImageView", 0, loc); err != nil {
-		free(result, texture.state.allocator, loc)
-		return nil, err
-	}
+	vk_check(vk.CreateImageView(texture.state.device, &view_info, nil, &result.view), "vkCreateImageView", 0, loc) or_return
 	return result, nil
 }
 

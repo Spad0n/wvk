@@ -41,7 +41,7 @@ buffer_map_begin_update :: proc "contextless" (m: ^Buffer_Address_Map) -> u64 {
 	}
 }
 
-buffer_map_insert :: proc "contextless" (m: ^Buffer_Address_Map, base: u64, size: u64, buffer: u64) -> ^Buffer_Record {
+buffer_map_insert :: proc "contextless" (m: ^Buffer_Address_Map, base, size, buffer: u64) -> ^Buffer_Record {
 	previous := buffer_map_begin_update(m)
 	if m.occupied == ~u64(0) {
 		sync.atomic_store_explicit(&m.sequence, previous + 2, .Release)
@@ -56,8 +56,7 @@ buffer_map_insert :: proc "contextless" (m: ^Buffer_Address_Map, base: u64, size
 	sync.atomic_store_explicit(&m.count, index + 1, .Relaxed)
 	for index > 0 {
 		prev_idx := sync.atomic_load_explicit(&m.indices[index - 1], .Relaxed)
-		prev_base := sync.atomic_load_explicit(&m.records[prev_idx].base, .Relaxed)
-		if prev_base <= base do break
+		if sync.atomic_load_explicit(&m.records[prev_idx].base, .Relaxed) <= base do break
 		sync.atomic_store_explicit(&m.indices[index], prev_idx, .Relaxed)
 		index -= 1
 	}
@@ -70,9 +69,7 @@ buffer_map_remove :: proc "contextless" (m: ^Buffer_Address_Map, record: ^Buffer
 	previous := buffer_map_begin_update(m)
 	size := sync.atomic_load_explicit(&m.count, .Relaxed)
 	index: u64 = 0
-	for index < size {
-		idx := sync.atomic_load_explicit(&m.indices[index], .Relaxed)
-		if &m.records[idx] == record do break
+	for index < size && &m.records[sync.atomic_load_explicit(&m.indices[index], .Relaxed)] != record {
 		index += 1
 	}
 	assert_contextless(index < size, "buffer_map_remove could not find record", loc)
@@ -95,23 +92,19 @@ buffer_map_resolve :: proc "contextless" (m: ^Buffer_Address_Map, gpu: Gpu_Ptr, 
 		last := u32(sync.atomic_load_explicit(&m.count, .Relaxed))
 		for first < last {
 			middle := first + (last - first) / 2
-			idx := sync.atomic_load_explicit(&m.indices[middle], .Relaxed)
-			rec := &m.records[idx]
+			rec := &m.records[sync.atomic_load_explicit(&m.indices[middle], .Relaxed)]
 			if sync.atomic_load_explicit(&rec.base, .Relaxed) <= address {
 				first = middle + 1
 			} else {
 				last = middle
 			}
 		}
-		base: u64 = 0
-		size: u64 = 0
-		buf: u64 = 0
+		base, size, buf: u64
 		if first > 0 {
-			idx := sync.atomic_load_explicit(&m.indices[first - 1], .Relaxed)
-			rec := &m.records[idx]
+			rec := &m.records[sync.atomic_load_explicit(&m.indices[first - 1], .Relaxed)]
 			base = sync.atomic_load_explicit(&rec.base, .Relaxed)
 			size = sync.atomic_load_explicit(&rec.size, .Relaxed)
-			buf = sync.atomic_load_explicit(&rec.buffer, .Relaxed)
+			buf  = sync.atomic_load_explicit(&rec.buffer, .Relaxed)
 		}
 		sync.atomic_thread_fence(.Acquire)
 		if sync.atomic_load_explicit(&m.sequence, .Relaxed) != previous do continue
@@ -120,8 +113,6 @@ buffer_map_resolve :: proc "contextless" (m: ^Buffer_Address_Map, gpu: Gpu_Ptr, 
 			"Gpu_Ptr is not contained within any live Gpu_Heap",
 			loc,
 		)
-		offset = address - base
-		buffer = vk.Buffer(buf)
-		return
+		return vk.Buffer(buf), address - base
 	}
 }

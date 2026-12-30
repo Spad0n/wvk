@@ -2,79 +2,123 @@ package wvk
 
 import "base:runtime"
 import "core:container/queue"
-import "core:fmt"
 import "core:sync"
 import vk "vendor:vulkan"
 
 // -----------------------------------------------------------------------------
-// Error Formatting
+// Device, Queue & Timeline Types
 // -----------------------------------------------------------------------------
 
-// Formats any `Error` variant into `buf` without heap allocation. Returns `""` for `nil`.
-format_error :: proc(err: Error, buf: []byte) -> string {
-	switch e in err {
-	case nil:
-		return ""
-	case Vulkan_Error:
-		if e.byte_count != 0 {
-			return fmt.bprintf(
-				buf,
-				"%s failed: %v (%.2f MiB) at %s:%d",
-				e.operation,
-				e.result,
-				f64(e.byte_count) / (1024.0 * 1024.0),
-				e.location.file_path,
-				e.location.line,
-			)
-		}
-		return fmt.bprintf(
-			buf,
-			"%s failed: %v at %s:%d",
-			e.operation,
-			e.result,
-			e.location.file_path,
-			e.location.line,
-		)
-	case Unsupported_Error:
-		if len(e.detail) > 0 {
-			return fmt.bprintf(
-				buf,
-				"unsupported (%v): %s at %s:%d",
-				e.reason,
-				e.detail,
-				e.location.file_path,
-				e.location.line,
-			)
-		}
-		return fmt.bprintf(
-			buf,
-			"unsupported (%v) at %s:%d",
-			e.reason,
-			e.location.file_path,
-			e.location.line,
-		)
-	case Allocation_Error:
-		if e.requested_bytes != 0 {
-			return fmt.bprintf(
-				buf,
-				"allocation error (%v, %.2f MiB) at %s:%d",
-				e.kind,
-				f64(e.requested_bytes) / (1024.0 * 1024.0),
-				e.location.file_path,
-				e.location.line,
-			)
-		}
-		return fmt.bprintf(
-			buf,
-			"allocation error (%v) at %s:%d",
-			e.kind,
-			e.location.file_path,
-			e.location.line,
-		)
-	case runtime.Allocator_Error:
-		return fmt.bprintf(buf, "host allocator error: %v", e)
-	}
-	return ""
+/*
+Logical GPU execution queue role passed to `create_command_pool` and `submit`.
+
+`.Main` is always available and supports graphics, compute, transfer, and presentation.
+`.Compute` and `.Transfer` target dedicated async compute / copy-only hardware queues when exposed
+by the device, and fall back transparently (with internal queue synchronization) to `.Main` otherwise.
+*/
+Queue :: enum u8 {
+	Main     = 0,
+	Compute  = 1,
+	Transfer = 2,
+}
+
+// Identifies a monotonically increasing point on a `Timeline_Semaphore`.
+Timeline_Point :: struct {
+	semaphore: ^Timeline_Semaphore,
+	value:     u64,
+}
+
+// Immutable device capabilities, queue availability, alignments, and optional hardware feature flags.
+Device_Caps :: struct {
+	device_name:                        string,
+	has_dedicated_compute_queue:        bool,
+	has_dedicated_transfer_queue:       bool,
+	copy_texture_granularity:           [3]u32,
+	max_push_data_size:                 u64,
+	max_sampled_descriptors:            u32,
+	max_storage_descriptors:            u32,
+	max_sampler_descriptors:            u32,
+	texture_heap_alignment:             u64,
+	timestamp_period_ns:                f32,
+	sub_texel_precision_bits:           u32,
+	image_cube_array:                   bool,
+	texture_compression_bc:             bool,
+	texture_compression_astc:           bool,
+	storage_input_output16:             bool,
+	vertex_pipeline_stores_and_atomics: bool,
+	shader_demote_to_helper_invocation: bool,
+	draw_indirect_count:                bool,
+	depth_clamp:                        bool,
+	fill_mode_non_solid:                bool,
+	storage_push_constant16:            bool,
+	unified_image_layouts:              bool,
+	has_swapchain_maintenance:          bool,
+	descriptor_buffer_fallback:         bool,
+}
+
+// Configuration descriptor for `create_device`.
+Device_Desc :: struct {
+	present:                       Maybe(Present_Setup),
+	swapchain_format:              Format,
+	swapchain_color_space:         Color_Space,
+	present_mode:                  Present_Mode,
+	desired_swapchain_image_count: u32,
+	timestamp_query_count:         u32,
+}
+
+// Opaque 64-bit timeline semaphore handle created with `create_timeline_semaphore`.
+Timeline_Semaphore :: struct {
+	state:     ^Device,
+	semaphore: vk.Semaphore,
+}
+
+// Opaque Vulkan 1.3 device state created with `create_device` and destroyed with `destroy_device`.
+Device :: struct {
+	allocator:                         runtime.Allocator,
+	instance:                          vk.Instance,
+	debug_messenger:                   vk.DebugUtilsMessengerEXT,
+	physical_device:                   vk.PhysicalDevice,
+	device:                            vk.Device,
+	queues:                            [dynamic; QUEUE_TYPE_COUNT]Physical_Queue,
+	queue_slots:                       [Queue]u32,
+	surface:                           vk.SurfaceKHR,
+	queue_families:                    [dynamic; QUEUE_TYPE_COUNT]u32,
+	timestamp_query_count:             u32,
+	memory_properties:                 vk.PhysicalDeviceMemoryProperties,
+	physical_properties:               vk.PhysicalDeviceProperties,
+	device_name_buf:                   [vk.MAX_PHYSICAL_DEVICE_NAME_SIZE]u8,
+	descriptor_heap:                   bool,
+	maintenance5:                      bool,
+	heap_properties:                   vk.PhysicalDeviceDescriptorHeapPropertiesEXT,
+	descriptor_properties:             vk.PhysicalDeviceDescriptorBufferPropertiesEXT,
+	resource_descriptor_stride:        u64,
+	sampler_descriptor_stride:         u64,
+	descriptor_layouts:                [3]vk.DescriptorSetLayout,
+	descriptor_offsets:                [3]vk.DeviceSize,
+	descriptor_counts:                 [3]u32,
+	pipeline_layout:                   vk.PipelineLayout,
+	buffer_map:                        ^Buffer_Address_Map,
+	max_sampled_descriptors:           u32,
+	max_storage_descriptors:           u32,
+	max_sampler_descriptors:           u32,
+	max_timeline_value_difference:     u64,
+	texture_heap_alignment:            u64,
+	texture_memory_type:               u32,
+	caps:                              Device_Caps,
+	format_features:                   [FORMAT_COUNT]vk.FormatFeatureFlags2,
+	texture_compression_etc2:          bool,
+	swapchain_color_space_enabled:     bool,
+	swapchain_maintenance:             bool,
+	presentation_retirement:           vk.Semaphore,
+	presentation_retirement_value:     u64,
+	completed_presentation_retirement: u64,
+	swapchain_delete_queue:            Swapchain_Delete_Queue,
+	present_contexts:                  [MAX_SWAPCHAIN_IMAGES]Present_Context,
+	retired_swapchains:                [MAX_SWAPCHAIN_IMAGES]Retired_Swapchain,
+	swapchain:                         ^Swapchain,
+	acquired_swapchain:                ^Swapchain,
+	present_context_count:             u32,
+	next_present_context:              u32,
 }
 
 // -----------------------------------------------------------------------------
@@ -94,6 +138,7 @@ create_device :: proc(
 	allocator := context.allocator,
 	loc := #caller_location,
 ) -> (device: ^Device, err: Error) {
+	overrides := default_feature_overrides()
 	actual_desc := desc
 	if actual_desc.desired_swapchain_image_count == 0 {
 		actual_desc.desired_swapchain_image_count = DEFAULT_PRESENT_CONTEXTS
@@ -105,7 +150,6 @@ create_device :: proc(
 	}
 
 	present_setup, presentation := actual_desc.present.?
-
 	loader_version: u32 = vk.API_VERSION_1_0
 	vk_check(vk.EnumerateInstanceVersion(&loader_version), "vkEnumerateInstanceVersion", 0, loc) or_return
 	if loader_version < vk.API_VERSION_1_3 {
@@ -113,32 +157,32 @@ create_device :: proc(
 	}
 
 	state := new(Device, allocator, loc) or_return
-	defer if err != nil {
-		destroy_device(state, loc)
-	}
+	defer if err != nil do destroy_device(state, loc)
 	state.allocator = allocator
 	queue.init(&state.swapchain_delete_queue, 0, allocator, loc) or_return
-	state.timestamp_query_count = actual_desc.timestamp_query_count
+	state.timestamp_query_count  = actual_desc.timestamp_query_count
 	state.texture_heap_alignment = 16
-	state.texture_memory_type = vk.MAX_MEMORY_TYPES
-	state.present_context_count = actual_desc.desired_swapchain_image_count if presentation else 0
+	state.texture_memory_type    = vk.MAX_MEMORY_TYPES
+	state.present_context_count  = actual_desc.desired_swapchain_image_count if presentation else 0
 
-	instance_extensions: [MAX_INSTANCE_EXTENSIONS]vk.ExtensionProperties
-	instance_extension_count := enumerate_instance_extensions(instance_extensions[:], loc) or_return
+	inst_exts_buf: [MAX_INSTANCE_EXTENSIONS]vk.ExtensionProperties
+	inst_ext_count := u32(len(inst_exts_buf))
+	check_vk_enum(
+		vk.EnumerateInstanceExtensionProperties(nil, &inst_ext_count, raw_data(inst_exts_buf[:])),
+		"vkEnumerateInstanceExtensionProperties", .Missing_Instance_Extension, "instance extension list exceeded capacity", loc,
+	) or_return
+	inst_exts := inst_exts_buf[:inst_ext_count]
 
-	inst_ext_slice := instance_extensions[:instance_extension_count]
-	state.swapchain_color_space_enabled = presentation && has_extension_name(inst_ext_slice, vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
-	has_surface_caps2 := presentation && has_extension_name(inst_ext_slice, vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
-	khr_surface_maintenance1 := !WVK_DISABLE_SWAPCHAIN_MAINTENANCE && has_surface_caps2 && !WVK_DISABLE_KHR_SWAPCHAIN_MAINTENANCE && has_extension_name(inst_ext_slice, vk.KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
-	ext_surface_maintenance1 := !WVK_DISABLE_SWAPCHAIN_MAINTENANCE && has_surface_caps2 && has_extension_name(inst_ext_slice, vk.EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+	state.swapchain_color_space_enabled = presentation && has_extension_name(inst_exts, vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
+	has_surface_caps2 := presentation && has_extension_name(inst_exts, vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
+	khr_surf_maint := !overrides.disable_swapchain_maintenance && has_surface_caps2 && !overrides.disable_khr_swapchain_maintenance && has_extension_name(inst_exts, vk.KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+	ext_surf_maint := !overrides.disable_swapchain_maintenance && has_surface_caps2 && has_extension_name(inst_exts, vk.EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
 
 	if presentation {
 		for user_ext in present_setup.instance_extensions {
-			if !has_extension_name(inst_ext_slice, user_ext) {
-				return nil, unsupported_err(.Missing_Instance_Extension, string(user_ext), loc)
-			}
+			if !has_extension_name(inst_exts, user_ext) do return nil, unsupported_err(.Missing_Instance_Extension, string(user_ext), loc)
 		}
-		if !has_extension_name(inst_ext_slice, vk.KHR_SURFACE_EXTENSION_NAME) {
+		if !has_extension_name(inst_exts, vk.KHR_SURFACE_EXTENSION_NAME) {
 			return nil, unsupported_err(.Missing_Instance_Extension, string(vk.KHR_SURFACE_EXTENSION_NAME), loc)
 		}
 		if actual_desc.swapchain_color_space != .Srgb && !state.swapchain_color_space_enabled {
@@ -146,40 +190,30 @@ create_device :: proc(
 		}
 	}
 
-	enabled_instance_extensions: [dynamic; MAX_INSTANCE_EXTENSIONS]cstring
+	enabled_inst_exts: [dynamic; MAX_INSTANCE_EXTENSIONS]cstring
 	enabled_layers: [dynamic; 1]cstring
-
 	when ODIN_DEBUG {
 		layers: [MAX_INSTANCE_LAYERS]vk.LayerProperties
-		layer_count := enumerate_instance_layers(layers[:], loc) or_return
-		debug_utils_available := has_extension_name(inst_ext_slice, vk.EXT_DEBUG_UTILS_EXTENSION_NAME)
-		validation_available := has_layer_name(layers[:layer_count], "VK_LAYER_KHRONOS_validation")
-		if debug_utils_available do add_unique_extension(&enabled_instance_extensions, vk.EXT_DEBUG_UTILS_EXTENSION_NAME)
-		if validation_available {
-			append(&enabled_layers, "VK_LAYER_KHRONOS_validation")
-		}
+		layer_count := u32(len(layers))
+		check_vk_enum(
+			vk.EnumerateInstanceLayerProperties(&layer_count, raw_data(layers[:])),
+			"vkEnumerateInstanceLayerProperties", .Vulkan_Loader_Unavailable, "instance layer list exceeded capacity", loc,
+		) or_return
+		debug_utils_available := has_extension_name(inst_exts, vk.EXT_DEBUG_UTILS_EXTENSION_NAME)
+		if debug_utils_available do add_unique_extension(&enabled_inst_exts, vk.EXT_DEBUG_UTILS_EXTENSION_NAME)
+		if has_layer_name(layers[:layer_count], "VK_LAYER_KHRONOS_validation") do append(&enabled_layers, "VK_LAYER_KHRONOS_validation")
 	}
 
 	if presentation {
-		for user_ext in present_setup.instance_extensions {
-			add_unique_extension(&enabled_instance_extensions, user_ext)
-		}
-		if state.swapchain_color_space_enabled {
-			add_unique_extension(&enabled_instance_extensions, vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
-		}
-		add_unique_extension(&enabled_instance_extensions, vk.KHR_SURFACE_EXTENSION_NAME)
-		if has_surface_caps2 {
-			add_unique_extension(&enabled_instance_extensions, vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
-		}
-		if khr_surface_maintenance1 {
-			add_unique_extension(&enabled_instance_extensions, vk.KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
-		}
-		if ext_surface_maintenance1 {
-			add_unique_extension(&enabled_instance_extensions, vk.EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
-		}
+		for user_ext in present_setup.instance_extensions do add_unique_extension(&enabled_inst_exts, user_ext)
+		if state.swapchain_color_space_enabled do add_unique_extension(&enabled_inst_exts, vk.EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME)
+		add_unique_extension(&enabled_inst_exts, vk.KHR_SURFACE_EXTENSION_NAME)
+		if has_surface_caps2 do add_unique_extension(&enabled_inst_exts, vk.KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)
+		if khr_surf_maint    do add_unique_extension(&enabled_inst_exts, vk.KHR_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
+		if ext_surf_maint    do add_unique_extension(&enabled_inst_exts, vk.EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME)
 	}
 
-	app_info := vk.ApplicationInfo {
+	app_info := vk.ApplicationInfo{
 		sType              = .APPLICATION_INFO,
 		pApplicationName   = "wvk application",
 		applicationVersion = vk.MAKE_VERSION(0, 3, 0),
@@ -187,16 +221,15 @@ create_device :: proc(
 		engineVersion      = vk.MAKE_VERSION(0, 3, 0),
 		apiVersion         = vk.API_VERSION_1_4 if loader_version >= vk.API_VERSION_1_4 else vk.API_VERSION_1_3,
 	}
-	instance_info := vk.InstanceCreateInfo {
+	inst_info := vk.InstanceCreateInfo{
 		sType                   = .INSTANCE_CREATE_INFO,
 		pApplicationInfo        = &app_info,
 		enabledLayerCount       = u32(len(enabled_layers)),
 		ppEnabledLayerNames     = raw_data(enabled_layers[:]),
-		enabledExtensionCount   = u32(len(enabled_instance_extensions)),
-		ppEnabledExtensionNames = raw_data(enabled_instance_extensions[:]),
+		enabledExtensionCount   = u32(len(enabled_inst_exts)),
+		ppEnabledExtensionNames = raw_data(enabled_inst_exts[:]),
 	}
-	vk_check(vk.CreateInstance(&instance_info, nil, &state.instance), "vkCreateInstance", 0, loc) or_return
-
+	vk_check(vk.CreateInstance(&inst_info, nil, &state.instance), "vkCreateInstance", 0, loc) or_return
 	vk.load_proc_addresses_instance(state.instance)
 
 	when ODIN_DEBUG {
@@ -204,234 +237,195 @@ create_device :: proc(
 			if vk.CreateDebugUtilsMessengerEXT == nil || vk.DestroyDebugUtilsMessengerEXT == nil {
 				return nil, unsupported_err(.Missing_Instance_Extension, "VK_EXT_debug_utils entry points missing", loc)
 			}
-			debug_info := vk.DebugUtilsMessengerCreateInfoEXT {
+			dbg_info := vk.DebugUtilsMessengerCreateInfoEXT{
 				sType           = .DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
 				messageSeverity = {.WARNING, .ERROR},
 				messageType     = {.GENERAL, .VALIDATION, .PERFORMANCE},
 				pfnUserCallback = debug_callback,
 			}
-			vk_check(vk.CreateDebugUtilsMessengerEXT(state.instance, &debug_info, nil, &state.debug_messenger), "vkCreateDebugUtilsMessengerEXT", 0, loc) or_return
+			vk_check(vk.CreateDebugUtilsMessengerEXT(state.instance, &dbg_info, nil, &state.debug_messenger), "vkCreateDebugUtilsMessengerEXT", 0, loc) or_return
 		}
 	}
 
 	if presentation {
-		if present_setup.create_surface == nil {
-			return nil, unsupported_err(.Surface_Create_Failed, "Present_Setup.create_surface is nil", loc)
-		}
+		if present_setup.create_surface == nil do return nil, unsupported_err(.Surface_Create_Failed, "Present_Setup.create_surface is nil", loc)
 		state.surface = present_setup.create_surface(state.instance, present_setup.userdata)
-		if state.surface == 0 {
-			return nil, unsupported_err(.Surface_Create_Failed, "Present_Setup.create_surface returned null VkSurfaceKHR", loc)
-		}
+		if state.surface == 0 do return nil, unsupported_err(.Surface_Create_Failed, "Present_Setup.create_surface returned null VkSurfaceKHR", loc)
 	}
 
-	physical_devices: [MAX_PHYSICAL_DEVICES]vk.PhysicalDevice
-	physical_device_count := enumerate_physical_devices(state.instance, physical_devices[:], loc) or_return
+	phys_devices: [MAX_PHYSICAL_DEVICES]vk.PhysicalDevice
+	phys_count := u32(len(phys_devices))
+	check_vk_enum(
+		vk.EnumeratePhysicalDevices(state.instance, &phys_count, raw_data(phys_devices[:])),
+		"vkEnumeratePhysicalDevices", .No_Compatible_Device, "physical device list exceeded capacity", loc,
+	) or_return
 
 	selected: Candidate
 	has_selected := false
 	selected_score := -1
-	last_missing_ext := ""
-	last_rejection_reason := ""
-
-	for index: u32 = 0; index < physical_device_count; index += 1 {
-		physical_device := physical_devices[index]
-		candidate: Candidate
-		compatible := inspect_candidate(physical_device, state.surface, loader_version, khr_surface_maintenance1, ext_surface_maintenance1, actual_desc, &candidate, loc) or_return
+	last_missing_ext, last_rejection: string
+	for pd in phys_devices[:phys_count] {
+		cand, compatible := inspect_candidate(pd, state.surface, loader_version, khr_surf_maint, ext_surf_maint, actual_desc.timestamp_query_count != 0, overrides, loc) or_return
 		if !compatible {
-			if len(candidate.missing_extension) > 0 {
-				last_missing_ext = candidate.missing_extension
-			} else if len(candidate.rejection_reason) > 0 {
-				last_rejection_reason = candidate.rejection_reason
-			}
+			if len(cand.missing_extension) > 0 do last_missing_ext = cand.missing_extension
+			else if len(cand.rejection_reason) > 0 do last_rejection = cand.rejection_reason
 			continue
 		}
-		score := physical_device_type_score(candidate.properties.deviceType)
-		if !has_selected || score > selected_score {
-			selected = candidate
-			selected_score = score
-			has_selected = true
+		if score := DEVICE_TYPE_SCORE[cand.properties.deviceType]; !has_selected || score > selected_score {
+			selected, selected_score, has_selected = cand, score, true
 		}
-		if candidate.properties.deviceType == .DISCRETE_GPU {
-			break
-		}
+		if cand.properties.deviceType == .DISCRETE_GPU do break
 	}
 	if !has_selected {
-		if len(last_missing_ext) > 0 {
-			return nil, unsupported_err(.Missing_Device_Extension, last_missing_ext, loc)
-		}
-		detail := last_rejection_reason if len(last_rejection_reason) > 0 else "no compatible Vulkan 1.3 GPU found"
-		return nil, unsupported_err(.No_Compatible_Device, detail, loc)
+		if len(last_missing_ext) > 0 do return nil, unsupported_err(.Missing_Device_Extension, last_missing_ext, loc)
+		return nil, unsupported_err(.No_Compatible_Device, last_rejection if len(last_rejection) > 0 else "no compatible Vulkan 1.3 GPU found", loc)
 	}
 
-	state.physical_device = selected.physical_device
-	state.physical_properties = selected.properties
-	state.device_name_buf = selected.properties.deviceName
-	state.descriptor_heap = selected.descriptor_heap
-	state.maintenance5 = selected.maintenance5
-	state.heap_properties = selected.heap_properties
-	state.descriptor_properties = selected.descriptor_properties
+	state.physical_device               = selected.physical_device
+	state.physical_properties           = selected.properties
+	state.device_name_buf               = selected.properties.deviceName
+	state.descriptor_heap               = selected.descriptor_heap
+	state.maintenance5                  = selected.maintenance5
+	state.heap_properties               = selected.heap_properties
+	state.descriptor_properties         = selected.descriptor_properties
 	state.max_timeline_value_difference = selected.vulkan12_properties.maxTimelineSemaphoreValueDifference
-	state.memory_properties = selected.memory_properties
-	state.texture_compression_etc2 = selected.texture_compression_etc2
-	state.swapchain_maintenance = selected.swapchain_maintenance
+	state.memory_properties             = selected.memory_properties
+	state.texture_compression_etc2      = selected.texture_compression_etc2
+	state.swapchain_maintenance         = selected.caps.has_swapchain_maintenance
 	for format in Format {
-		if format != .Undefined {
-			state.format_features[format] = optimal_format_features(state.physical_device, format)
-		}
+		if format != .Undefined do state.format_features[format] = optimal_format_features(state.physical_device, format)
 	}
 
-	// Build physical queues (1 for .Main, plus optional dedicated .Compute and .Transfer).
-	// Missing dedicated roles fall back to slot 0 (.Main).
 	queue_priority: f32 = 1.0
 	queue_infos: [dynamic; QUEUE_TYPE_COUNT]vk.DeviceQueueCreateInfo
 	any_timestamps := false
 	for type := 0; type < QUEUE_TYPE_COUNT; type += 1 {
 		role := Queue(type)
-		if !selected.queue_present[type] {
+		if !selected.queues.present[type] {
 			state.queue_slots[role] = 0
 			continue
 		}
-		slot_idx := u32(len(state.queues))
-		state.queue_slots[role] = slot_idx
+		state.queue_slots[role] = u32(len(state.queues))
 		cmd_infos := make([dynamic]vk.CommandBufferSubmitInfo, 0, 0, state.allocator, loc) or_return
 		wait_infos, wait_err := make([dynamic]vk.SemaphoreSubmitInfo, 0, 0, state.allocator, loc)
 		if wait_err != nil {
 			delete(cmd_infos, loc)
 			return nil, wait_err
 		}
+		fam := selected.queues.families[type]
 		append(&state.queues, Physical_Queue{
-			family_index         = selected.queue_families[type],
-			flags                = selected.queue_flags[type],
-			timestamps           = selected.timestamps[type],
-			command_submit_infos = cmd_infos,
-			wait_submit_infos    = wait_infos,
+			family_index = fam, flags = selected.queues.flags[type], timestamps = selected.queues.timestamps[type],
+			command_submit_infos = cmd_infos, wait_submit_infos = wait_infos,
 		})
-		append(&state.queue_families, selected.queue_families[type])
-		append(&queue_infos, vk.DeviceQueueCreateInfo{
-			sType            = .DEVICE_QUEUE_CREATE_INFO,
-			queueFamilyIndex = selected.queue_families[type],
-			queueCount       = 1,
-			pQueuePriorities = &queue_priority,
-		})
-		if selected.timestamps[type] {
-			any_timestamps = true
-		}
+		append(&state.queue_families, fam)
+		append(&queue_infos, vk.DeviceQueueCreateInfo{sType = .DEVICE_QUEUE_CREATE_INFO, queueFamilyIndex = fam, queueCount = 1, pQueuePriorities = &queue_priority})
+		any_timestamps = any_timestamps || selected.queues.timestamps[type]
 	}
 
-	enabled_features: Queried_Features
-	init_queried_features(
-		&enabled_features,
-		selected.maintenance5,
-		selected.descriptor_heap,
-		!selected.descriptor_heap,
-		selected.address_commands,
-		selected.unified_image_layouts,
-		selected.swapchain_maintenance,
-	)
-	enabled_features.core.features.imageCubeArray                                 = b32(selected.image_cube_array)
-	enabled_features.core.features.samplerAnisotropy                              = true
-	enabled_features.core.features.shaderInt16                                    = true
-	enabled_features.core.features.shaderInt64                                    = true
-	enabled_features.core.features.depthClamp                                     = b32(selected.depth_clamp)
-	enabled_features.core.features.fillModeNonSolid                               = b32(selected.fill_mode_non_solid)
-	enabled_features.core.features.depthBiasClamp                                 = true
-	enabled_features.core.features.independentBlend                               = true
-	enabled_features.core.features.textureCompressionBC                           = b32(selected.texture_compression_bc)
-	enabled_features.core.features.textureCompressionASTC_LDR                     = b32(selected.texture_compression_astc)
-	enabled_features.core.features.textureCompressionETC2                         = b32(selected.texture_compression_etc2)
-	enabled_features.core.features.fragmentStoresAndAtomics                       = true
-	enabled_features.core.features.vertexPipelineStoresAndAtomics                 = b32(selected.vertex_pipeline_stores_and_atomics)
-	enabled_features.core.features.multiDrawIndirect                              = true
-	enabled_features.core.features.drawIndirectFirstInstance                      = true
-	enabled_features.core.features.shaderSampledImageArrayDynamicIndexing         = b32(!selected.descriptor_heap)
-	enabled_features.core.features.shaderStorageImageArrayDynamicIndexing         = b32(!selected.descriptor_heap)
-	enabled_features.vulkan11.storageBuffer16BitAccess                            = true
-	enabled_features.vulkan11.storagePushConstant16                               = b32(selected.storage_push_constant16)
-	enabled_features.vulkan11.storageInputOutput16                                = b32(selected.storage_input_output16)
-	enabled_features.vulkan11.shaderDrawParameters                                = true
-	enabled_features.vulkan12.drawIndirectCount                                   = b32(selected.draw_indirect_count)
-	enabled_features.vulkan12.shaderFloat16                                       = true
-	enabled_features.vulkan12.scalarBlockLayout                                   = true
-	enabled_features.vulkan12.bufferDeviceAddress                                 = true
-	enabled_features.vulkan12.timelineSemaphore                                   = true
-	enabled_features.vulkan12.hostQueryReset                                      = b32(any_timestamps)
-	enabled_features.vulkan12.descriptorIndexing                                  = b32(!selected.descriptor_heap)
-	enabled_features.vulkan12.runtimeDescriptorArray                              = b32(!selected.descriptor_heap)
-	enabled_features.vulkan12.shaderSampledImageArrayNonUniformIndexing           = b32(!selected.descriptor_heap)
-	enabled_features.vulkan12.shaderStorageImageArrayNonUniformIndexing           = b32(!selected.descriptor_heap)
-	enabled_features.vulkan12.descriptorBindingVariableDescriptorCount            = b32(!selected.descriptor_heap)
-	enabled_features.vulkan13.synchronization2                                    = true
-	enabled_features.vulkan13.dynamicRendering                                    = true
-	enabled_features.vulkan13.maintenance4                                        = true
-	enabled_features.vulkan13.shaderDemoteToHelperInvocation                      = b32(selected.shader_demote_to_helper_invocation)
-	enabled_features.maintenance5.maintenance5                                    = b32(selected.maintenance5)
-	enabled_features.descriptor_heap.descriptorHeap                               = b32(selected.descriptor_heap)
-	enabled_features.untyped_pointers.shaderUntypedPointers                       = b32(selected.descriptor_heap)
-	enabled_features.descriptor_buffer.descriptorBuffer                           = b32(!selected.descriptor_heap)
-	enabled_features.address_commands.deviceAddressCommands                       = b32(selected.address_commands)
-	enabled_features.unified_image_layouts.unifiedImageLayouts                    = b32(selected.unified_image_layouts)
-	enabled_features.swapchain_maintenance.swapchainMaintenance1                  = b32(selected.swapchain_maintenance)
+	c := selected.caps
+	ef: Queried_Features
+	init_queried_features(&ef, {
+		maintenance5          = selected.maintenance5,
+		descriptor_heap       = selected.descriptor_heap,
+		descriptor_buffer     = !selected.descriptor_heap,
+		address_commands      = selected.address_commands,
+		unified_image_layouts = c.unified_image_layouts,
+		swapchain_maintenance = c.has_swapchain_maintenance,
+	})
+	ef.core.features = {
+		imageCubeArray                         = b32(c.image_cube_array),
+		samplerAnisotropy                      = true,
+		shaderInt16                            = true,
+		shaderInt64                            = true,
+		depthClamp                             = b32(c.depth_clamp),
+		fillModeNonSolid                       = b32(c.fill_mode_non_solid),
+		depthBiasClamp                         = true,
+		independentBlend                       = true,
+		textureCompressionBC                   = b32(c.texture_compression_bc),
+		textureCompressionASTC_LDR             = b32(c.texture_compression_astc),
+		textureCompressionETC2                 = b32(selected.texture_compression_etc2),
+		fragmentStoresAndAtomics               = true,
+		vertexPipelineStoresAndAtomics         = b32(c.vertex_pipeline_stores_and_atomics),
+		multiDrawIndirect                      = true,
+		drawIndirectFirstInstance              = true,
+		shaderSampledImageArrayDynamicIndexing = b32(!selected.descriptor_heap),
+		shaderStorageImageArrayDynamicIndexing = b32(!selected.descriptor_heap),
+	}
+	ef.vulkan11.storageBuffer16BitAccess                   = true
+	ef.vulkan11.storagePushConstant16                      = b32(c.storage_push_constant16)
+	ef.vulkan11.storageInputOutput16                       = b32(c.storage_input_output16)
+	ef.vulkan11.shaderDrawParameters                       = true
+	ef.vulkan12.drawIndirectCount                          = b32(c.draw_indirect_count)
+	ef.vulkan12.shaderFloat16                              = true
+	ef.vulkan12.scalarBlockLayout                          = true
+	ef.vulkan12.bufferDeviceAddress                        = true
+	ef.vulkan12.timelineSemaphore                          = true
+	ef.vulkan12.hostQueryReset                             = b32(any_timestamps)
+	ef.vulkan12.descriptorIndexing                         = b32(!selected.descriptor_heap)
+	ef.vulkan12.runtimeDescriptorArray                     = b32(!selected.descriptor_heap)
+	ef.vulkan12.shaderSampledImageArrayNonUniformIndexing  = b32(!selected.descriptor_heap)
+	ef.vulkan12.shaderStorageImageArrayNonUniformIndexing  = b32(!selected.descriptor_heap)
+	ef.vulkan12.descriptorBindingVariableDescriptorCount   = b32(!selected.descriptor_heap)
+	ef.vulkan13.synchronization2                           = true
+	ef.vulkan13.dynamicRendering                           = true
+	ef.vulkan13.maintenance4                               = true
+	ef.vulkan13.shaderDemoteToHelperInvocation             = b32(c.shader_demote_to_helper_invocation)
+	ef.maintenance5.maintenance5                           = b32(selected.maintenance5)
+	ef.descriptor_heap.descriptorHeap                      = b32(selected.descriptor_heap)
+	ef.untyped_pointers.shaderUntypedPointers              = b32(selected.descriptor_heap)
+	ef.descriptor_buffer.descriptorBuffer                  = b32(!selected.descriptor_heap)
+	ef.address_commands.deviceAddressCommands              = b32(selected.address_commands)
+	ef.unified_image_layouts.unifiedImageLayouts           = b32(c.unified_image_layouts)
+	ef.swapchain_maintenance.swapchainMaintenance1         = b32(c.has_swapchain_maintenance)
 
-	enabled_device_extensions: [dynamic; 10]cstring
+	enabled_dev_exts: [dynamic; 10]cstring
 	if selected.descriptor_heap {
-		append(&enabled_device_extensions, vk.EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)
-		append(&enabled_device_extensions, vk.KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME)
-		if selected.needs_maintenance5_ext {
-			append(&enabled_device_extensions, vk.KHR_MAINTENANCE_5_EXTENSION_NAME)
-		}
+		append(&enabled_dev_exts, vk.EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)
+		append(&enabled_dev_exts, vk.KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME)
+		if selected.needs_maintenance5_ext do append(&enabled_dev_exts, vk.KHR_MAINTENANCE_5_EXTENSION_NAME)
 	} else {
-		append(&enabled_device_extensions, vk.EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
+		append(&enabled_dev_exts, vk.EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
 	}
-	if selected.address_commands {
-		append(&enabled_device_extensions, vk.KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME)
-	}
-	if selected.unified_image_layouts {
-		append(&enabled_device_extensions, vk.KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME)
-	}
+	if selected.address_commands do append(&enabled_dev_exts, vk.KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME)
+	if c.unified_image_layouts   do append(&enabled_dev_exts, vk.KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME)
 	if presentation {
-		append(&enabled_device_extensions, vk.KHR_SWAPCHAIN_EXTENSION_NAME)
-		if selected.swapchain_maintenance {
-			append(&enabled_device_extensions, vk.KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME if selected.khr_swapchain_maintenance else vk.EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
+		append(&enabled_dev_exts, vk.KHR_SWAPCHAIN_EXTENSION_NAME)
+		if c.has_swapchain_maintenance {
+			append(&enabled_dev_exts, vk.KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME if selected.khr_swapchain_maintenance else vk.EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME)
 		}
 	}
 
-	device_info := vk.DeviceCreateInfo {
+	dev_info := vk.DeviceCreateInfo{
 		sType                   = .DEVICE_CREATE_INFO,
-		pNext                   = &enabled_features.core,
+		pNext                   = &ef.core,
 		queueCreateInfoCount    = u32(len(queue_infos)),
 		pQueueCreateInfos       = raw_data(queue_infos[:]),
-		enabledExtensionCount   = u32(len(enabled_device_extensions)),
-		ppEnabledExtensionNames = raw_data(enabled_device_extensions[:]) if len(enabled_device_extensions) > 0 else nil,
+		enabledExtensionCount   = u32(len(enabled_dev_exts)),
+		ppEnabledExtensionNames = raw_data(enabled_dev_exts[:]) if len(enabled_dev_exts) > 0 else nil,
 	}
-	vk_check(vk.CreateDevice(state.physical_device, &device_info, nil, &state.device), "vkCreateDevice", 0, loc) or_return
-
+	vk_check(vk.CreateDevice(state.physical_device, &dev_info, nil, &state.device), "vkCreateDevice", 0, loc) or_return
 	vk.load_proc_addresses_device(state.device)
+	for &q in state.queues do vk.GetDeviceQueue(state.device, q.family_index, 0, &q.queue)
 
-	for &q in state.queues {
-		vk.GetDeviceQueue(state.device, q.family_index, 0, &q.queue)
-	}
-
-	if !supports_gpu_heap_memory(state) {
+	if !supports_gpu_heap_memory(state.device, &state.memory_properties, state.queue_families[:], state.descriptor_heap) {
 		return nil, unsupported_err(.Memory_Type_Unavailable, "device lacks required GPU heap memory types", loc)
 	}
-	tex_mem_ok := select_texture_memory_type(state, loc) or_return
-	if !tex_mem_ok {
-		return nil, unsupported_err(.Memory_Type_Unavailable, "device lacks compatible device-local texture memory type", loc)
-	}
+	tex_mem_type, tex_align, tex_mem_ok := select_texture_memory_type(
+		state.physical_device, state.device, &state.physical_properties.limits,
+		&state.memory_properties, &state.format_features, state.queue_families[:], loc,
+	) or_return
+	if !tex_mem_ok do return nil, unsupported_err(.Memory_Type_Unavailable, "device lacks compatible device-local texture memory type", loc)
+	state.texture_memory_type, state.texture_heap_alignment = tex_mem_type, tex_align
 
 	if state.descriptor_heap {
 		if vk.WriteResourceDescriptorsEXT == nil || vk.WriteSamplerDescriptorsEXT == nil ||
-		   vk.CmdBindResourceHeapEXT == nil || vk.CmdBindSamplerHeapEXT == nil ||
-		   vk.CmdPushDataEXT == nil {
+		   vk.CmdBindResourceHeapEXT == nil || vk.CmdBindSamplerHeapEXT == nil || vk.CmdPushDataEXT == nil {
 			return nil, unsupported_err(.Missing_Device_Extension, "VK_EXT_descriptor_heap entry points missing", loc)
 		}
-	} else {
-		if vk.GetDescriptorEXT == nil || vk.GetDescriptorSetLayoutBindingOffsetEXT == nil ||
-		   vk.CmdBindDescriptorBuffersEXT == nil || vk.CmdSetDescriptorBufferOffsetsEXT == nil {
-			return nil, unsupported_err(.Missing_Device_Extension, "VK_EXT_descriptor_buffer entry points missing", loc)
-		}
+	} else if vk.GetDescriptorEXT == nil || vk.GetDescriptorSetLayoutBindingOffsetEXT == nil ||
+	          vk.CmdBindDescriptorBuffersEXT == nil || vk.CmdSetDescriptorBufferOffsetsEXT == nil {
+		return nil, unsupported_err(.Missing_Device_Extension, "VK_EXT_descriptor_buffer entry points missing", loc)
 	}
-
 	create_descriptor_bindings(state, loc) or_return
 
 	if selected.address_commands {
@@ -440,7 +434,7 @@ create_device :: proc(
 		   vk.CmdCopyMemoryToImageKHR == nil || vk.CmdCopyImageToMemoryKHR == nil {
 			return nil, unsupported_err(.Missing_Device_Extension, "VK_KHR_device_address_commands entry points missing", loc)
 		}
-		if selected.draw_indirect_count && (vk.CmdDrawIndirectCount2KHR == nil || vk.CmdDrawIndexedIndirectCount2KHR == nil) {
+		if c.draw_indirect_count && (vk.CmdDrawIndirectCount2KHR == nil || vk.CmdDrawIndexedIndirectCount2KHR == nil) {
 			return nil, unsupported_err(.Missing_Device_Extension, "VK_KHR_device_address_commands indirect count entry points missing", loc)
 		}
 	} else {
@@ -448,59 +442,34 @@ create_device :: proc(
 	}
 
 	if presentation {
-		type_info := vk.SemaphoreTypeCreateInfo {
-			sType         = .SEMAPHORE_TYPE_CREATE_INFO,
-			semaphoreType = .TIMELINE,
-		}
-		semaphore_info := vk.SemaphoreCreateInfo {
-			sType = .SEMAPHORE_CREATE_INFO,
-			pNext = &type_info,
-		}
-		vk_check(vk.CreateSemaphore(state.device, &semaphore_info, nil, &state.presentation_retirement), "vkCreateSemaphore (presentation)", 0, loc) or_return
-		for index: u32 = 0; index < state.present_context_count; index += 1 {
-			device_create_present_context(state, &state.present_contexts[index], loc) or_return
+		type_info := vk.SemaphoreTypeCreateInfo{sType = .SEMAPHORE_TYPE_CREATE_INFO, semaphoreType = .TIMELINE}
+		sem_info  := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO, pNext = &type_info}
+		vk_check(vk.CreateSemaphore(state.device, &sem_info, nil, &state.presentation_retirement), "vkCreateSemaphore (presentation)", 0, loc) or_return
+		for i: u32 = 0; i < state.present_context_count; i += 1 {
+			state.present_contexts[i] = create_present_context(state.device, loc) or_return
 		}
 	}
 
-	state.caps = {
-		device_name                        = string(cstring(&state.device_name_buf[0])),
-		has_dedicated_compute_queue        = selected.queue_present[1],
-		has_dedicated_transfer_queue       = selected.queue_present[2],
-		copy_texture_granularity           = selected.copy_texture_granularity if selected.queue_present[2] else {1, 1, 1},
-		max_push_data_size                 = u64(state.heap_properties.maxPushDataSize) if state.descriptor_heap else u64(selected.properties.limits.maxPushConstantsSize),
-		max_sampled_descriptors            = state.max_sampled_descriptors,
-		max_storage_descriptors            = state.max_storage_descriptors,
-		max_sampler_descriptors            = state.max_sampler_descriptors,
-		texture_heap_alignment             = state.texture_heap_alignment,
-		timestamp_period_ns                = selected.properties.limits.timestampPeriod,
-		sub_texel_precision_bits           = selected.properties.limits.subTexelPrecisionBits,
-		image_cube_array                   = selected.image_cube_array,
-		texture_compression_bc             = selected.texture_compression_bc,
-		texture_compression_astc           = selected.texture_compression_astc,
-		storage_input_output16             = selected.storage_input_output16,
-		vertex_pipeline_stores_and_atomics = selected.vertex_pipeline_stores_and_atomics,
-		shader_demote_to_helper_invocation = selected.shader_demote_to_helper_invocation,
-		draw_indirect_count                = selected.draw_indirect_count,
-		depth_clamp                        = selected.depth_clamp,
-		fill_mode_non_solid                = selected.fill_mode_non_solid,
-		storage_push_constant16            = selected.storage_push_constant16,
-		unified_image_layouts              = selected.unified_image_layouts,
-		has_swapchain_maintenance          = selected.swapchain_maintenance,
-		descriptor_buffer_fallback         = !state.descriptor_heap,
-	}
+	state.caps                         = selected.caps
+	state.caps.device_name             = string(cstring(&state.device_name_buf[0]))
+	state.caps.max_sampled_descriptors = state.max_sampled_descriptors
+	state.caps.max_storage_descriptors = state.max_storage_descriptors
+	state.caps.max_sampler_descriptors = state.max_sampler_descriptors
+	state.caps.texture_heap_alignment  = state.texture_heap_alignment
 
 	if presentation {
 		state.swapchain = new(Swapchain, state.allocator, loc) or_return
-		state.swapchain.state = state
-		state.swapchain.fallback_width = present_setup.width
-		state.swapchain.fallback_height = present_setup.height
-		state.swapchain.has_fallback_extent = present_setup.width != 0 || present_setup.height != 0
-		state.swapchain.format = actual_desc.swapchain_format if actual_desc.swapchain_format != .Undefined else .Bgra8_Srgb
-		state.swapchain.color_space = .EXTENDED_SRGB_LINEAR_EXT if actual_desc.swapchain_color_space == .Extended_Srgb_Linear else .SRGB_NONLINEAR
-		state.swapchain.present_mode = to_vk_present_mode(actual_desc.present_mode)
+		state.swapchain^ = {
+			state               = state,
+			fallback_width      = present_setup.width,
+			fallback_height     = present_setup.height,
+			has_fallback_extent = present_setup.width != 0 || present_setup.height != 0,
+			format              = actual_desc.swapchain_format if actual_desc.swapchain_format != .Undefined else .Bgra8_Srgb,
+			color_space         = .EXTENDED_SRGB_LINEAR_EXT if actual_desc.swapchain_color_space == .Extended_Srgb_Linear else .SRGB_NONLINEAR,
+			present_mode        = VK_PRESENT_MODES[actual_desc.present_mode],
+		}
 		recreate_swapchain(state.swapchain, loc) or_return
 	}
-
 	return state, nil
 }
 
@@ -514,17 +483,15 @@ destroy_device :: proc(d: ^Device, loc := #caller_location) {
 		destroy_owned_swapchain(d, loc)
 		swapchain_delete_queue_collect(&d.swapchain_delete_queue, d.device, d.completed_presentation_retirement)
 		assert(queue.len(d.swapchain_delete_queue) == 0, "pending swapchain deletions remained after draining device", loc)
-	}
-	if d.device != nil && d.presentation_retirement != 0 {
-		vk.DestroySemaphore(d.device, d.presentation_retirement, nil)
+		if d.presentation_retirement != 0 do vk.DestroySemaphore(d.device, d.presentation_retirement, nil)
 	}
 	for &q in d.queues {
 		delete(q.command_submit_infos, loc)
 		delete(q.wait_submit_infos, loc)
 	}
 	queue.destroy(&d.swapchain_delete_queue)
-	for index: u32 = 0; index < d.present_context_count; index += 1 {
-		device_destroy_present_context(d, &d.present_contexts[index], loc)
+	for i: u32 = 0; i < d.present_context_count; i += 1 {
+		destroy_present_context(d.device, &d.present_contexts[i], loc)
 	}
 	if d.buffer_map != nil {
 		assert(sync.atomic_load_explicit(&d.buffer_map.count, .Relaxed) == 0, "All Gpu_Heaps must be destroyed before destroy_device", loc)
@@ -532,16 +499,14 @@ destroy_device :: proc(d: ^Device, loc := #caller_location) {
 	}
 	if d.device != nil {
 		if d.pipeline_layout != 0 do vk.DestroyPipelineLayout(d.device, d.pipeline_layout, nil)
-		for layout in d.descriptor_layouts {
-			if layout != 0 do vk.DestroyDescriptorSetLayout(d.device, layout, nil)
-		}
+		for layout in d.descriptor_layouts do if layout != 0 do vk.DestroyDescriptorSetLayout(d.device, layout, nil)
 		vk.DestroyDevice(d.device, nil)
 	}
-	if d.instance != nil && d.surface != 0 do vk.DestroySurfaceKHR(d.instance, d.surface, nil)
-	if d.instance != nil && d.debug_messenger != 0 && vk.DestroyDebugUtilsMessengerEXT != nil {
-		vk.DestroyDebugUtilsMessengerEXT(d.instance, d.debug_messenger, nil)
+	if d.instance != nil {
+		if d.surface != 0 do vk.DestroySurfaceKHR(d.instance, d.surface, nil)
+		if d.debug_messenger != 0 && vk.DestroyDebugUtilsMessengerEXT != nil do vk.DestroyDebugUtilsMessengerEXT(d.instance, d.debug_messenger, nil)
+		vk.DestroyInstance(d.instance, nil)
 	}
-	if d.instance != nil do vk.DestroyInstance(d.instance, nil)
 	free(d, allocator, loc)
 }
 
@@ -564,53 +529,32 @@ get_device_caps :: proc(device: ^Device, loc := #caller_location) -> Device_Caps
 // Queries whether `format` supports all requested `usage` flags with optimal tiling on `device`.
 supports_texture_format :: proc(device: ^Device, format: Format, usage: Texture_Usage, loc := #caller_location) -> bool {
 	assert(device != nil && format != .Undefined && int(format) < FORMAT_COUNT && has_valid_texture_usage_bits(usage), "supports_texture_format received invalid arguments", loc)
-
-	info := get_texture_format_info(format)
+	info := FORMAT_TABLE[format]
 	if (info.depth || info.stencil) && (.Color_Attachment in usage) do return false
 	if !info.depth && !info.stencil && (.Depth_Stencil_Attachment in usage) do return false
 	if info.depth && info.stencil && (.Transfer_Source in usage || .Transfer_Destination in usage) do return false
-
-	switch texture_compression(format) {
+	switch info.compression {
 	case .None:
-	case .Etc2:
-		if !device.texture_compression_etc2 do return false
-	case .Astc:
-		if !device.caps.texture_compression_astc do return false
-	case .Bc:
-		if !device.caps.texture_compression_bc do return false
+	case .Etc2: if !device.texture_compression_etc2 do return false
+	case .Astc: if !device.caps.texture_compression_astc do return false
+	case .Bc:   if !device.caps.texture_compression_bc do return false
 	}
-
-	available := device.format_features[format]
 	required := required_format_features(usage)
-	return (available & required) == required
+	return (device.format_features[format] & required) == required
 }
 
 // -----------------------------------------------------------------------------
 // Timeline Semaphores
 // -----------------------------------------------------------------------------
 
-create_timeline_semaphore :: proc(
-	device: ^Device,
-	initial_value: u64 = 0,
-	loc := #caller_location,
-) -> (sem: ^Timeline_Semaphore, err: Error) {
+create_timeline_semaphore :: proc(device: ^Device, initial_value: u64 = 0, loc := #caller_location) -> (sem: ^Timeline_Semaphore, err: Error) {
 	assert(device != nil, "create_timeline_semaphore called with a null device", loc)
-
-	timeline_info := vk.SemaphoreTypeCreateInfo {
-		sType         = .SEMAPHORE_TYPE_CREATE_INFO,
-		semaphoreType = .TIMELINE,
-		initialValue  = initial_value,
-	}
-	create_info := vk.SemaphoreCreateInfo {
-		sType = .SEMAPHORE_CREATE_INFO,
-		pNext = &timeline_info,
-	}
 	result := new(Timeline_Semaphore, device.allocator, loc) or_return
+	defer if err != nil do free(result, device.allocator, loc)
 	result.state = device
-	if err := vk_check(vk.CreateSemaphore(device.device, &create_info, nil, &result.semaphore), "vkCreateSemaphore (timeline)", 0, loc); err != nil {
-		free(result, device.allocator, loc)
-		return nil, err
-	}
+	timeline_info := vk.SemaphoreTypeCreateInfo{sType = .SEMAPHORE_TYPE_CREATE_INFO, semaphoreType = .TIMELINE, initialValue = initial_value}
+	create_info   := vk.SemaphoreCreateInfo{sType = .SEMAPHORE_CREATE_INFO, pNext = &timeline_info}
+	vk_check(vk.CreateSemaphore(device.device, &create_info, nil, &result.semaphore), "vkCreateSemaphore (timeline)", 0, loc) or_return
 	return result, nil
 }
 
@@ -623,20 +567,14 @@ destroy_timeline_semaphore :: proc(semaphore: ^Timeline_Semaphore, loc := #calle
 
 timeline_completed_value :: proc(semaphore: ^Timeline_Semaphore, loc := #caller_location) -> (value: u64, err: Error) {
 	assert(semaphore != nil && semaphore.state != nil && semaphore.semaphore != 0, "timeline_completed_value received an invalid semaphore", loc)
-	return query_timeline_value(semaphore, loc)
+	vk_check(vk.GetSemaphoreCounterValue(semaphore.state.device, semaphore.semaphore, &value), "vkGetSemaphoreCounterValue", 0, loc) or_return
+	return value, nil
 }
 
 wait_timeline :: proc(point: Timeline_Point, loc := #caller_location) -> Error {
 	semaphore := point.semaphore
 	assert(semaphore != nil && semaphore.state != nil && semaphore.semaphore != 0, "wait_timeline requires a live timeline semaphore", loc)
-
-	handle := semaphore.semaphore
-	val := point.value
-	wait_info := vk.SemaphoreWaitInfo {
-		sType          = .SEMAPHORE_WAIT_INFO,
-		semaphoreCount = 1,
-		pSemaphores    = &handle,
-		pValues        = &val,
-	}
+	handle, val := semaphore.semaphore, point.value
+	wait_info := vk.SemaphoreWaitInfo{sType = .SEMAPHORE_WAIT_INFO, semaphoreCount = 1, pSemaphores = &handle, pValues = &val}
 	return vk_check(vk.WaitSemaphores(semaphore.state.device, &wait_info, ~u64(0)), "vkWaitSemaphores (timeline)", 0, loc)
 }
