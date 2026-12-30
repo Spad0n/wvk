@@ -1,6 +1,6 @@
-/* -*- compile-command: "python3 tools/compile_shader.py test_shader.hlsl -T cs_6_6 -E computeMain -o test_shader_cs.spv && python3 tools/compile_shader.py test_shader.hlsl -T vs_6_6 -E vertexMain -o test_shader_vs.spv && python3 tools/compile_shader.py test_shader.hlsl -T vs_6_6 -E pointVertexMain -o test_shader_points_vs.spv && python3 tools/compile_shader.py test_shader.hlsl -T ps_6_6 -E fragmentMain -o test_shader_fs.spv" -*- */
+/* -*- compile-command: "python3 ../tools/compile_shader.py test_shader.hlsl -T cs_6_6 -E computeMain -o test_shader_cs.spv && python3 ../tools/compile_shader.py test_shader.hlsl -T vs_6_6 -E vertexMain -o test_shader_vs.spv && python3 ../tools/compile_shader.py test_shader.hlsl -T vs_6_6 -E pointVertexMain -o test_shader_points_vs.spv && python3 ../tools/compile_shader.py test_shader.hlsl -T ps_6_6 -E fragmentMain -o test_shader_fs.spv" -*- */
 
-#include "shader.hlsl"
+#include "../shader.hlsl"
 
 struct ComputeRoot
 {

@@ -1,8 +1,7 @@
-package wvk
+package wvk_tests
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:container/queue"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
@@ -10,6 +9,71 @@ import "core:strings"
 import "core:testing"
 import "core:thread"
 import vk "vendor:vulkan"
+import gpu ".."
+
+@(private = "file") WVK_MINIMAL_PROFILE                 :: #config(WVK_MINIMAL_PROFILE, false)
+@(private = "file") WVK_DISABLE_DESCRIPTOR_HEAP         :: #config(WVK_DISABLE_DESCRIPTOR_HEAP, WVK_MINIMAL_PROFILE)
+@(private = "file") WVK_DISABLE_DEVICE_ADDRESS_COMMANDS :: #config(WVK_DISABLE_DEVICE_ADDRESS_COMMANDS, WVK_MINIMAL_PROFILE)
+@(private = "file") WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS   :: #config(WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS, WVK_MINIMAL_PROFILE)
+@(private = "file") WVK_DISABLE_MULTI_QUEUE             :: #config(WVK_DISABLE_MULTI_QUEUE, WVK_MINIMAL_PROFILE)
+@(private = "file") WVK_DISABLE_DRAW_INDIRECT_COUNT     :: #config(WVK_DISABLE_DRAW_INDIRECT_COUNT, WVK_MINIMAL_PROFILE)
+@(private = "file") WVK_DISABLE_DEPTH_CLAMP             :: #config(WVK_DISABLE_DEPTH_CLAMP, WVK_MINIMAL_PROFILE)
+@(private = "file") WVK_DISABLE_WIREFRAME               :: #config(WVK_DISABLE_WIREFRAME, WVK_MINIMAL_PROFILE)
+
+@(private = "file") TEST_SHADER_PACKAGE_MAGIC   :: u32(0x534B5657) // "WVKS"
+@(private = "file") TEST_SHADER_PACKAGE_VERSION :: u32(1)
+@(private = "file") TEST_SPIRV_MAGIC            :: u32(0x07230203)
+
+@(private = "file")
+test_unpack_shader_package :: proc(data: []byte) -> (heap_spv: []byte, buffer_spv: []byte, is_package: bool, valid: bool) {
+	HEADER_SIZE :: 4 * size_of(u32)
+	if len(data) < HEADER_SIZE || uintptr(raw_data(data)) % align_of(u32) != 0 {
+		return nil, nil, false, false
+	}
+	header := ([^]u32)(raw_data(data))
+	if header[0] != TEST_SHADER_PACKAGE_MAGIC do return nil, nil, false, false
+	version     := header[1]
+	heap_size   := int(header[2])
+	buffer_size := int(header[3])
+	if version != TEST_SHADER_PACKAGE_VERSION do return nil, nil, true, false
+	if (heap_size != 0 && heap_size < 20) || (buffer_size != 0 && buffer_size < 20) ||
+	   ((heap_size | buffer_size) & 3) != 0 || (heap_size == 0 && buffer_size == 0) ||
+	   HEADER_SIZE + heap_size + buffer_size != len(data) {
+		return nil, nil, true, false
+	}
+	if heap_size > 0 {
+		heap_spv = data[HEADER_SIZE : HEADER_SIZE + heap_size]
+		if (^u32)(raw_data(heap_spv))^ != TEST_SPIRV_MAGIC do return nil, nil, true, false
+	}
+	if buffer_size > 0 {
+		buffer_spv = data[HEADER_SIZE + heap_size : HEADER_SIZE + heap_size + buffer_size]
+		if (^u32)(raw_data(buffer_spv))^ != TEST_SPIRV_MAGIC do return nil, nil, true, false
+	}
+	return heap_spv, buffer_spv, true, true
+}
+
+@(private = "file")
+test_spirv_uses_descriptor_heap :: proc(code: []byte) -> bool {
+	SPV_OP_EXTENSION :: u16(10)
+	SPV_OP_FUNCTION  :: u16(54)
+	if len(code) < 5 * size_of(u32) || (len(code) % size_of(u32)) != 0 || uintptr(raw_data(code)) % align_of(u32) != 0 {
+		return false
+	}
+	words := ([^]u32)(raw_data(code))[:len(code) / size_of(u32)]
+	if words[0] != TEST_SPIRV_MAGIC do return false
+	for pos := 5; pos < len(words); {
+		w0 := words[pos]
+		wc := int(w0 >> 16)
+		op := u16(w0 & 0xFFFF)
+		if wc == 0 || pos + wc > len(words) || op == SPV_OP_FUNCTION do break
+		if op == SPV_OP_EXTENSION && wc > 1 {
+			name_bytes := ([^]byte)(&words[pos + 1])[:(wc - 1) * size_of(u32)]
+			if string(cstring(raw_data(name_bytes))) == "SPV_EXT_descriptor_heap" do return true
+		}
+		pos += wc
+	}
+	return false
+}
 
 TEST_SHADER_CS_SPV_WORDS        :: #load("test_shader_cs.spv", []u32)
 TEST_SHADER_VS_SPV_WORDS        :: #load("test_shader_vs.spv", []u32)
@@ -44,7 +108,7 @@ Test_Graphics_Root :: struct {
 // Minimal test-local bump helper over `Mem_Ptr` (Phase 2 will add full Bump/Heap/Texture allocators).
 @(private = "file")
 Test_Linear_Cursor :: struct {
-	mem:    Mem_Ptr,
+	mem:    gpu.Mem_Ptr,
 	offset: u64,
 }
 
@@ -55,58 +119,58 @@ test_align_up :: proc(value, alignment: u64) -> u64 {
 }
 
 @(private = "file")
-test_alloc_ptr :: proc(cursor: ^Test_Linear_Cursor, $T: typeid, loc := #caller_location) -> Ptr(T) {
+test_alloc_ptr :: proc(cursor: ^Test_Linear_Cursor, $T: typeid, loc := #caller_location) -> gpu.Ptr(T) {
 	align := max(u64(align_of(T)), 16)
 	off := test_align_up(cursor.offset, align)
 	cursor.offset = off + u64(size_of(T))
-	return mem_as_ptr(cursor.mem, T, off, loc)
+	return gpu.mem_as_ptr(cursor.mem, T, off, loc)
 }
 
 @(private = "file")
-test_alloc_slice :: proc(cursor: ^Test_Linear_Cursor, $T: typeid, count: u64, loc := #caller_location) -> Slice(T) {
+test_alloc_slice :: proc(cursor: ^Test_Linear_Cursor, $T: typeid, count: u64, loc := #caller_location) -> gpu.Slice(T) {
 	align := max(u64(align_of(T)), 16)
 	off := test_align_up(cursor.offset, align)
 	cursor.offset = off + count * u64(size_of(T))
-	return mem_as_slice(cursor.mem, T, count, off, loc)
+	return gpu.mem_as_slice(cursor.mem, T, count, off, loc)
 }
 
 @(private = "file")
 Test_Texture_Cursor :: struct {
-	device: ^Device,
-	heap:   Texture_Heap,
+	device: ^gpu.Device,
+	heap:   gpu.Texture_Heap,
 	offset: u64,
 }
 
 @(private = "file")
 test_place_texture :: proc(
 	cursor: ^Test_Texture_Cursor,
-	desc: Texture_Desc,
+	desc: gpu.Texture_Desc,
 	loc := #caller_location,
-) -> (tex: ^Texture, err: Error) {
-	sa := get_texture_size_align(cursor.device, desc, loc) or_return
+) -> (tex: ^gpu.Texture, err: gpu.Error) {
+	sa := gpu.get_texture_size_align(cursor.device, desc, loc) or_return
 	off := test_align_up(cursor.offset, max(sa.align, 1))
-	tex = create_texture(cursor.device, desc, cursor.heap, off, loc) or_return
+	tex = gpu.create_texture(cursor.device, desc, cursor.heap, off, loc) or_return
 	cursor.offset = off + sa.size
 	return tex, nil
 }
 
 @(private = "file")
-expect_ok :: proc(t: ^testing.T, err: Error, context_msg: string, loc := #caller_location) -> bool {
+expect_ok :: proc(t: ^testing.T, err: gpu.Error, context_msg: string, loc := #caller_location) -> bool {
 	if err == nil do return true
 	buf: [512]byte
-	msg := format_error(err, buf[:])
+	msg := gpu.format_error(err, buf[:])
 	testing.expect(t, false, fmt.tprintf("%s: %s", context_msg, msg), loc = loc)
 	return false
 }
 
 @(test)
 test_device_caps_and_memory_types :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
 	if !testing.expect(t, device != nil, "create_device returned nil device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	caps := get_device_caps(device)
+	caps := gpu.get_device_caps(device)
 	testing.expect(t, len(caps.device_name) > 0, "device_name should be non-empty")
 	testing.expect(t, caps.copy_texture_granularity.x >= 1 && caps.copy_texture_granularity.y >= 1 && caps.copy_texture_granularity.z >= 1, "copy_texture_granularity should be >= {1,1,1}")
 	testing.expect(t, caps.max_push_data_size >= size_of(u64), "max_push_data_size should hold a 64-bit GPU address")
@@ -126,46 +190,40 @@ test_device_caps_and_memory_types :: proc(t: ^testing.T) {
 		testing.expect(t, !caps.unified_image_layouts, "WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS should disable unified_image_layouts")
 	}
 	testing.expect(t, !caps.has_swapchain_maintenance, "headless device should report has_swapchain_maintenance == false")
-	testing.expect_value(t, to_vk_stage({.Dispatch_Indirect}), vk.PipelineStageFlags2{.DRAW_INDIRECT})
-	testing.expect_value(t, to_vk_access({.Host_Write}), vk.AccessFlags2{.HOST_WRITE})
-	testing.expect_value(t, to_vk_access({.Descriptor_Read}, true), vk.AccessFlags2{.SAMPLER_HEAP_READ_EXT, .RESOURCE_HEAP_READ_EXT})
-	testing.expect_value(t, to_vk_access({.Descriptor_Read}, false), vk.AccessFlags2{.DESCRIPTOR_BUFFER_READ_EXT})
 	when WVK_DISABLE_MULTI_QUEUE {
 		testing.expect(t, !caps.has_dedicated_compute_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated compute queue")
 		testing.expect(t, !caps.has_dedicated_transfer_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated transfer queue")
 		testing.expect_value(t, caps.copy_texture_granularity, [3]u32{1, 1, 1})
 	}
-	testing.expect_value(t, get_supported_present_modes(device), Present_Modes{})
-	testing.expect_value(t, get_present_mode(device), Present_Mode.Fifo)
+	testing.expect_value(t, gpu.get_supported_present_modes(device), gpu.Present_Modes{})
+	testing.expect_value(t, gpu.get_present_mode(device), gpu.Present_Mode.Fifo)
 
-	// Verify Buffer_Address_Map lock-free insert/resolve/remove/full-overflow/reuse directly.
-	{
-		test_map: Buffer_Address_Map
-		recs: [64]^Buffer_Record
-		for i in 0 ..< 64 {
-			base := u64(0x1000_0000) + u64(i) * 0x10000
-			recs[i] = buffer_map_insert(&test_map, base, 0x8000, u64(i + 1))
-			testing.expect(t, recs[i] != nil, "buffer_map_insert should succeed up to 64 live heaps")
+	// Verify Buffer_Address_Map 64-heap cap, overflow error (`Heap_Map_Full`), and slot reuse via public API.
+	if device.buffer_map != nil {
+		heaps: [64]gpu.Gpu_Heap
+		created := 0
+		defer for j in 0 ..< created {
+			if heaps[j].owner != nil do gpu.destroy_gpu_heap(heaps[j])
 		}
-		testing.expect(t, buffer_map_insert(&test_map, 0x9000_0000, 0x1000, 99) == nil, "65th buffer_map_insert should return nil")
-		buf, off := buffer_map_resolve(&test_map, Gpu_Ptr{ptr = rawptr(uintptr(0x1000_0000 + 37 * 0x10000 + 0x1230)), size = 64})
-		testing.expect_value(t, u64(buf), u64(38))
-		testing.expect_value(t, off, u64(0x1230))
-		buffer_map_remove(&test_map, recs[37])
-		reused := buffer_map_insert(&test_map, 0x9000_0000, 0x1000, 99)
-		testing.expect(t, reused != nil, "buffer_map_insert should reuse freed slot")
-		buf2, off2 := buffer_map_resolve(&test_map, Gpu_Ptr{ptr = rawptr(uintptr(0x9000_0100)), size = 16})
-		testing.expect_value(t, u64(buf2), u64(99))
-		testing.expect_value(t, off2, u64(0x100))
-		buffer_map_remove(&test_map, reused)
 		for i in 0 ..< 64 {
-			if i != 37 do buffer_map_remove(&test_map, recs[i])
+			h, h_err := gpu.create_gpu_heap(device, 64, .Cpu_Visible)
+			if !expect_ok(t, h_err, "create_gpu_heap (64-slot cap)") do return
+			heaps[i] = h
+			created = i + 1
 		}
-		testing.expect_value(t, test_map.count, u64(0))
+		_, full_err := gpu.create_gpu_heap(device, 64, .Cpu_Visible)
+		alloc_e, is_alloc_e := full_err.(gpu.Allocation_Error)
+		testing.expect(t, is_alloc_e && alloc_e.kind == .Heap_Map_Full, "65th live Gpu_Heap without device_address_commands must return Heap_Map_Full")
+
+		gpu.destroy_gpu_heap(heaps[37])
+		heaps[37] = {}
+		reused, reuse_err := gpu.create_gpu_heap(device, 64, .Cpu_Visible)
+		if !expect_ok(t, reuse_err, "create_gpu_heap (reuse freed slot)") do return
+		heaps[37] = reused
 	}
 
 	// Verify create_gpu_heap + Mem_Ptr / Ptr(T) / Slice(T) helpers on .Cpu_Visible.
-	gpu_heap, heap_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+	gpu_heap, heap_err := gpu.create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
 	if !expect_ok(t, heap_err, "create_gpu_heap (.Cpu_Visible)") do return
 	testing.expect(t, gpu_heap.owner != nil, "gpu_heap.owner should be non-nil")
 	testing.expect(t, gpu_heap.range.cpu != nil, "Cpu_Visible heap must have CPU mapping")
@@ -173,102 +231,102 @@ test_device_caps_and_memory_types :: proc(t: ^testing.T) {
 	testing.expect_value(t, gpu_heap.range.size, u64(64 * 1024))
 	testing.expect(t, (uintptr(gpu_heap.range.ptr) & 15) == 0, "gpu_heap BDA address should be 16-byte aligned")
 
-	sub := mem_subrange(gpu_heap.range, 64, 512)
+	sub := gpu.mem_subrange(gpu_heap.range, 64, 512)
 	testing.expect_value(t, sub.size, u64(512))
 	testing.expect_value(t, uintptr(sub.ptr) - uintptr(gpu_heap.range.ptr), uintptr(64))
 	testing.expect_value(t, uintptr(sub.cpu) - uintptr(gpu_heap.range.cpu), uintptr(64))
 
-	adv := ptr_advance(sub, 32)
+	adv := gpu.ptr_advance(sub, 32)
 	testing.expect_value(t, adv.size, u64(480))
 	testing.expect_value(t, uintptr(adv.ptr) - uintptr(sub.ptr), uintptr(32))
 
-	p_u64 := mem_as_ptr(adv, u64, 0)
+	p_u64 := gpu.mem_as_ptr(adv, u64, 0)
 	p_u64.cpu^ = 0xCAFE_BABE_1234_5678
 	testing.expect_value(t, p_u64.cpu^, u64(0xCAFE_BABE_1234_5678))
 	testing.expect_value(t, p_u64.size, u64(size_of(u64)))
 	testing.expect_value(t, p_u64.ptr, adv.ptr)
 
-	s_u32 := mem_as_slice(adv, u32, 16, 16)
-	testing.expect_value(t, slice_len(s_u32), 16)
+	s_u32 := gpu.mem_as_slice(adv, u32, 16, 16)
+	testing.expect_value(t, gpu.slice_len(s_u32), 16)
 	testing.expect_value(t, len(s_u32.cpu), 16)
 	for i in 0 ..< 16 {
 		s_u32.cpu[i] = u32(i * 10)
 	}
-	sub_s := subslice(s_u32, 4, 10)
-	testing.expect_value(t, slice_len(sub_s), 6)
+	sub_s := gpu.subslice(s_u32, 4, 10)
+	testing.expect_value(t, gpu.slice_len(sub_s), 6)
 	testing.expect_value(t, len(sub_s.cpu), 6)
 	testing.expect_value(t, sub_s.cpu[0], u32(40))
 	testing.expect_value(t, sub_s.cpu[5], u32(90))
 	testing.expect_value(t, uintptr(sub_s.ptr) - uintptr(s_u32.ptr), uintptr(4 * size_of(u32)))
 
-	tail_s := subslice(s_u32, 12)
-	testing.expect_value(t, slice_len(tail_s), 4)
+	tail_s := gpu.subslice(s_u32, 12)
+	testing.expect_value(t, gpu.slice_len(tail_s), 4)
 	testing.expect_value(t, tail_s.cpu[0], u32(120))
 
-	first_ptr := slice_to_ptr(sub_s)
+	first_ptr := gpu.slice_to_ptr(sub_s)
 	testing.expect_value(t, first_ptr.cpu^, u32(40))
 	testing.expect_value(t, first_ptr.ptr, sub_s.ptr)
 	testing.expect_value(t, first_ptr.size, u64(size_of(u32)))
 
-	destroy_gpu_heap(gpu_heap)
+	gpu.destroy_gpu_heap(gpu_heap)
 
 	// Re-creating a Gpu_Heap should succeed cleanly after destruction.
-	gpu_heap2, heap2_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+	gpu_heap2, heap2_err := gpu.create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
 	if !expect_ok(t, heap2_err, "second create_gpu_heap") do return
-	defer destroy_gpu_heap(gpu_heap2)
+	defer gpu.destroy_gpu_heap(gpu_heap2)
 	testing.expect(t, gpu_heap2.range.ptr != nil, "second gpu_heap should have valid BDA GPU address")
 
 	// Verify .Gpu_Only heap with Slice(T) / subslice / slice_len / slice_to_ptr (cpu == nil).
-	gpu_only, gpu_only_err := create_gpu_heap(device, 64 * 1024, .Gpu_Only)
+	gpu_only, gpu_only_err := gpu.create_gpu_heap(device, 64 * 1024, .Gpu_Only)
 	if !expect_ok(t, gpu_only_err, "create_gpu_heap (.Gpu_Only)") do return
-	defer destroy_gpu_heap(gpu_only)
+	defer gpu.destroy_gpu_heap(gpu_only)
 	testing.expect(t, gpu_only.range.cpu == nil, "Gpu_Only heap must have nil cpu pointer")
 	testing.expect(t, gpu_only.range.ptr != nil, "Gpu_Only heap must have non-nil GPU address")
 
-	gpu_slice := mem_as_slice(gpu_only.range, u32, 32, 64)
+	gpu_slice := gpu.mem_as_slice(gpu_only.range, u32, 32, 64)
 	testing.expect(t, gpu_slice.cpu == nil, "Gpu_Only Slice(T).cpu must be nil")
-	testing.expect_value(t, slice_len(gpu_slice), 32)
-	gpu_sub := subslice(gpu_slice, 8, 24)
+	testing.expect_value(t, gpu.slice_len(gpu_slice), 32)
+	gpu_sub := gpu.subslice(gpu_slice, 8, 24)
 	testing.expect(t, gpu_sub.cpu == nil, "Gpu_Only subslice.cpu must remain nil")
-	testing.expect_value(t, slice_len(gpu_sub), 16)
+	testing.expect_value(t, gpu.slice_len(gpu_sub), 16)
 	testing.expect_value(t, uintptr(gpu_sub.ptr) - uintptr(gpu_slice.ptr), uintptr(8 * size_of(u32)))
-	gpu_elem := slice_to_ptr(gpu_sub)
+	gpu_elem := gpu.slice_to_ptr(gpu_sub)
 	testing.expect(t, gpu_elem.cpu == nil, "Gpu_Only slice_to_ptr.cpu must be nil")
 	testing.expect_value(t, gpu_elem.ptr, gpu_sub.ptr)
 	testing.expect_value(t, gpu_elem.size, u64(size_of(u32)))
 
 	// Verify create_texture_heap + get_texture_size_align + create_texture.
-	tex_heap, tex_heap_err := create_texture_heap(device, 4 * 1024 * 1024)
+	tex_heap, tex_heap_err := gpu.create_texture_heap(device, 4 * 1024 * 1024)
 	if !expect_ok(t, tex_heap_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
-	tex_desc := Texture_Desc{
+	tex_desc := gpu.Texture_Desc{
 		extent = {32, 32, 1},
 		format = .Rgba8_Unorm,
 		usage  = {.Sampled, .Transfer_Destination},
 	}
-	sa, sa_err := get_texture_size_align(device, tex_desc)
+	sa, sa_err := gpu.get_texture_size_align(device, tex_desc)
 	if !expect_ok(t, sa_err, "get_texture_size_align") do return
 	testing.expect(t, sa.size > 0 && sa.align > 0, "texture size and alignment should be > 0")
 
-	tex, tex_err := create_texture(device, tex_desc, tex_heap, 0)
+	tex, tex_err := gpu.create_texture(device, tex_desc, tex_heap, 0)
 	if !expect_ok(t, tex_err, "create_texture") do return
-	destroy_texture(tex)
+	gpu.destroy_texture(tex)
 
 	// Verify unified texture descriptor heap capacity.
-	tex_desc_heap, desc_err := create_texture_descriptor_heap(device, 8)
+	tex_desc_heap, desc_err := gpu.create_texture_descriptor_heap(device, 8)
 	if !expect_ok(t, desc_err, "create_texture_descriptor_heap(8)") do return
-	defer destroy_texture_descriptor_heap(tex_desc_heap)
+	defer gpu.destroy_texture_descriptor_heap(tex_desc_heap)
 	testing.expect_value(t, tex_desc_heap.capacity, u32(8))
 }
 
 @(test)
 test_error_union_and_formatting :: proc(t: ^testing.T) {
 	buf: [512]byte
-	testing.expect_value(t, format_error(nil, buf[:]), "")
+	testing.expect_value(t, gpu.format_error(nil, buf[:]), "")
 
 	// Synthetic formatting checks for Vulkan_Error and runtime.Allocator_Error.
-	vk_err_msg := format_error(Vulkan_Error{
+	vk_err_msg := gpu.format_error(gpu.Vulkan_Error{
 		result     = .ERROR_OUT_OF_DEVICE_MEMORY,
 		operation  = "vkAllocateMemory",
 		byte_count = 4 * 1024 * 1024,
@@ -278,83 +336,73 @@ test_error_union_and_formatting :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(vk_err_msg, "4.00 MiB"), "Vulkan_Error format should contain MiB size")
 	testing.expect(t, strings.contains(vk_err_msg, "wvk_test.odin"), "Vulkan_Error format should contain file path")
 
-	alloc_err_msg := format_error(Error(runtime.Allocator_Error.Out_Of_Memory), buf[:])
+	alloc_err_msg := gpu.format_error(gpu.Error(runtime.Allocator_Error.Out_Of_Memory), buf[:])
 	testing.expect(t, strings.contains(alloc_err_msg, "Out_Of_Memory"), "Allocator_Error format should contain variant")
 
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	caps := get_device_caps(device)
+	caps := gpu.get_device_caps(device)
 
 	// 1. Zero-sized GPU heap -> Allocation_Error{.Zero_Size}.
-	zero_gpu, zero_gpu_err := create_gpu_heap(device, 0, .Gpu_Only)
+	zero_gpu, zero_gpu_err := gpu.create_gpu_heap(device, 0, .Gpu_Only)
 	testing.expect(t, zero_gpu.owner == nil, "zero-sized Gpu_Heap must return zero handle")
-	alloc_e, is_alloc := zero_gpu_err.(Allocation_Error)
+	alloc_e, is_alloc := zero_gpu_err.(gpu.Allocation_Error)
 	testing.expect(t, is_alloc, "expected Allocation_Error for zero-sized Gpu_Heap")
 	if is_alloc {
-		testing.expect_value(t, alloc_e.kind, Allocation_Error_Kind.Zero_Size)
+		testing.expect_value(t, alloc_e.kind, gpu.Allocation_Error_Kind.Zero_Size)
 		testing.expect(t, strings.has_suffix(alloc_e.location.file_path, "wvk_test.odin"), "error location should point to caller")
-		msg := format_error(zero_gpu_err, buf[:])
+		msg := gpu.format_error(zero_gpu_err, buf[:])
 		testing.expect(t, strings.contains(msg, "Zero_Size") && strings.contains(msg, "wvk_test.odin"), "formatted Allocation_Error should include kind and file")
 	}
 
 	// 2. Zero-sized Texture heap -> Allocation_Error{.Zero_Size}.
-	zero_tex, zero_tex_err := create_texture_heap(device, 0)
+	zero_tex, zero_tex_err := gpu.create_texture_heap(device, 0)
 	testing.expect(t, zero_tex.owner == nil, "zero-sized Texture_Heap must return zero handle")
-	alloc_e2, is_alloc2 := zero_tex_err.(Allocation_Error)
+	alloc_e2, is_alloc2 := zero_tex_err.(gpu.Allocation_Error)
 	testing.expect(t, is_alloc2 && alloc_e2.kind == .Zero_Size, "expected Allocation_Error{.Zero_Size} for zero-sized Texture_Heap")
 
 	// 3. Oversized texture & sampler descriptor heaps -> Unsupported_Error{.Descriptor_Limit_Exceeded}.
-	over_tex, over_tex_err := create_texture_descriptor_heap(device, caps.max_sampled_descriptors + 1)
+	over_tex, over_tex_err := gpu.create_texture_descriptor_heap(device, caps.max_sampled_descriptors + 1)
 	testing.expect(t, over_tex == nil, "oversized texture descriptor heap must return nil")
-	unsup_tex, is_unsup_tex := over_tex_err.(Unsupported_Error)
+	unsup_tex, is_unsup_tex := over_tex_err.(gpu.Unsupported_Error)
 	testing.expect(t, is_unsup_tex && unsup_tex.reason == .Descriptor_Limit_Exceeded, "expected Descriptor_Limit_Exceeded for texture descriptor heap")
 
-	over_smp, over_smp_err := create_sampler_descriptor_heap(device, caps.max_sampler_descriptors + 1)
+	over_smp, over_smp_err := gpu.create_sampler_descriptor_heap(device, caps.max_sampler_descriptors + 1)
 	testing.expect(t, over_smp == nil, "oversized sampler descriptor heap must return nil")
-	unsup_smp, is_unsup_smp := over_smp_err.(Unsupported_Error)
+	unsup_smp, is_unsup_smp := over_smp_err.(gpu.Unsupported_Error)
 	testing.expect(t, is_unsup_smp && unsup_smp.reason == .Descriptor_Limit_Exceeded, "expected Descriptor_Limit_Exceeded for sampler descriptor heap")
 
 	// 4. Incompatible texture placement (out-of-bounds offset on tiny heap) -> Allocation_Error{.Incompatible_Placement}.
-	tiny_tex_heap, tiny_err := create_texture_heap(device, 4096)
+	tiny_tex_heap, tiny_err := gpu.create_texture_heap(device, 4096)
 	if !expect_ok(t, tiny_err, "create_texture_heap (4 KiB)") do return
-	defer destroy_texture_heap(tiny_tex_heap)
+	defer gpu.destroy_texture_heap(tiny_tex_heap)
 
-	bad_tex, bad_tex_err := create_texture(device, {
+	bad_tex, bad_tex_err := gpu.create_texture(device, {
 		extent = {256, 256, 1},
 		format = .Rgba8_Unorm,
 		usage  = {.Sampled},
 	}, tiny_tex_heap, 0)
 	testing.expect(t, bad_tex == nil, "texture exceeding Texture_Heap bounds must fail")
-	place_e, is_place := bad_tex_err.(Allocation_Error)
+	place_e, is_place := bad_tex_err.(gpu.Allocation_Error)
 	testing.expect(t, is_place && place_e.kind == .Incompatible_Placement, "expected Allocation_Error{.Incompatible_Placement}")
 	if is_place {
 		testing.expect(t, place_e.requested_bytes > 4096, "requested_bytes should reflect image memory requirement")
 	}
 
 	// 5. Headless swapchain operations -> Unsupported_Error.
-	pm_err := set_present_mode(device, .Fifo)
-	pm_u, is_pm_u := pm_err.(Unsupported_Error)
+	pm_err := gpu.set_present_mode(device, .Fifo)
+	pm_u, is_pm_u := pm_err.(gpu.Unsupported_Error)
 	testing.expect(t, is_pm_u && pm_u.reason == .Present_Mode_Unsupported, "headless set_present_mode must return Present_Mode_Unsupported")
 	if is_pm_u {
-		msg := format_error(pm_err, buf[:])
+		msg := gpu.format_error(pm_err, buf[:])
 		testing.expect(t, strings.contains(msg, "Present_Mode_Unsupported"), "formatted Unsupported_Error should include reason")
 	}
 
-	fmt_err := set_swapchain_format(device, .Bgra8_Srgb, .Srgb)
-	fmt_u, is_fmt_u := fmt_err.(Unsupported_Error)
+	fmt_err := gpu.set_swapchain_format(device, .Bgra8_Srgb, .Srgb)
+	fmt_u, is_fmt_u := fmt_err.(gpu.Unsupported_Error)
 	testing.expect(t, is_fmt_u && fmt_u.reason == .Surface_Configuration, "headless set_swapchain_format must return Surface_Configuration")
-
-	// 6. Verify swapchain_delete_queue_push returns nil (never Error(Allocator_Error.None)).
-	{
-		dq: Swapchain_Delete_Queue
-		init_err := queue.init(&dq, 0)
-		testing.expect_value(t, init_err, runtime.Allocator_Error.None)
-		defer queue.destroy(&dq)
-		push_err := swapchain_delete_queue_push(&dq, 1, vk.SwapchainKHR(1), vk.ImageView(1))
-		testing.expect(t, push_err == nil, "swapchain_delete_queue_push must return nil Error on success")
-	}
 }
 
 @(test)
@@ -365,17 +413,17 @@ test_tracking_allocator_caller_location :: proc(t: ^testing.T) {
 	tracked_alloc := mem.tracking_allocator(&track)
 
 	{
-		device, err := create_device({timestamp_query_count = 32}, allocator = tracked_alloc)
+		device, err := gpu.create_device({timestamp_query_count = 32}, allocator = tracked_alloc)
 		if !expect_ok(t, err, "create_device (tracked)") do return
-		defer destroy_device(device)
+		defer gpu.destroy_device(device)
 
 		// Verify live allocation carries exact user #caller_location (wvk_test.odin + exact line).
 		sem_line := i32(#line + 1)
-		sem, sem_err := create_timeline_semaphore(device)
+		sem, sem_err := gpu.create_timeline_semaphore(device)
 		if !expect_ok(t, sem_err, "create_timeline_semaphore") do return
 
 		heap_line := i32(#line + 1)
-		gpu_heap, heap_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+		gpu_heap, heap_err := gpu.create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
 		if !expect_ok(t, heap_err, "create_gpu_heap") do return
 
 		found_sem_loc := false
@@ -389,68 +437,68 @@ test_tracking_allocator_caller_location :: proc(t: ^testing.T) {
 		testing.expect(t, found_sem_loc, "Tracking_Allocator should attribute Timeline_Semaphore allocation to wvk_test.odin caller line")
 		testing.expect(t, found_heap_loc, "Tracking_Allocator should attribute Gpu_Heap allocation to wvk_test.odin caller line")
 
-		tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+		tex_heap, th_err := gpu.create_texture_heap(device, 4 * 1024 * 1024)
 		if !expect_ok(t, th_err, "create_texture_heap") do return
-		defer destroy_texture_heap(tex_heap)
+		defer gpu.destroy_texture_heap(tex_heap)
 
-		tex, tex_err := create_texture(device, {
+		tex, tex_err := gpu.create_texture(device, {
 			extent = {16, 16, 1},
 			format = .Rgba8_Unorm,
 			usage  = {.Color_Attachment, .Sampled},
 		}, tex_heap, 0)
 		if !expect_ok(t, tex_err, "create_texture") do return
-		defer destroy_texture(tex)
+		defer gpu.destroy_texture(tex)
 
-		view, view_err := create_render_view(tex)
+		view, view_err := gpu.create_render_view(tex)
 		if !expect_ok(t, view_err, "create_render_view") do return
-		defer destroy_render_view(view)
+		defer gpu.destroy_render_view(view)
 
-		tdh, tdh_err := create_texture_descriptor_heap(device, 8)
+		tdh, tdh_err := gpu.create_texture_descriptor_heap(device, 8)
 		if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
-		defer destroy_texture_descriptor_heap(tdh)
+		defer gpu.destroy_texture_descriptor_heap(tdh)
 
-		sdh, sdh_err := create_sampler_descriptor_heap(device, 4)
+		sdh, sdh_err := gpu.create_sampler_descriptor_heap(device, 4)
 		if !expect_ok(t, sdh_err, "create_sampler_descriptor_heap") do return
-		defer destroy_sampler_descriptor_heap(sdh)
+		defer gpu.destroy_sampler_descriptor_heap(sdh)
 
-		if !expect_ok(t, write_texture_descriptor(tdh, 0, tex, .Sampled), "write_texture_descriptor") do return
-		if !expect_ok(t, write_sampler_descriptor(sdh, 0, {}), "write_sampler_descriptor") do return
-		copy_texture_descriptors(tdh, 0, tdh, 1, 1)
-		copy_sampler_descriptors(sdh, 0, sdh, 1, 1)
-		if !expect_ok(t, write_texture_descriptor(tdh, 1, tex, .Sampled), "overwrite copied tex descriptor") do return
-		if !expect_ok(t, write_sampler_descriptor(sdh, 1, {min_filter = .Nearest}), "overwrite copied smp descriptor") do return
+		if !expect_ok(t, gpu.write_texture_descriptor(tdh, 0, tex, .Sampled), "write_texture_descriptor") do return
+		if !expect_ok(t, gpu.write_sampler_descriptor(sdh, 0, {}), "write_sampler_descriptor") do return
+		gpu.copy_texture_descriptors(tdh, 0, tdh, 1, 1)
+		gpu.copy_sampler_descriptors(sdh, 0, sdh, 1, 1)
+		if !expect_ok(t, gpu.write_texture_descriptor(tdh, 1, tex, .Sampled), "overwrite copied tex descriptor") do return
+		if !expect_ok(t, gpu.write_sampler_descriptor(sdh, 1, {min_filter = .Nearest}), "overwrite copied smp descriptor") do return
 
-		cpso, cpso_err := create_compute_pso(device, {
+		cpso, cpso_err := gpu.create_compute_pso(device, {
 			code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
 			entry_point = "computeMain",
 		})
 		if !expect_ok(t, cpso_err, "create_compute_pso") do return
-		defer destroy_pso(cpso)
+		defer gpu.destroy_pso(cpso)
 
-		gpso, gpso_err := create_graphics_pso(device, {
+		gpso, gpso_err := gpu.create_graphics_pso(device, {
 			vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 			fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 			color_targets = {{format = .Rgba8_Unorm}},
 		})
 		if !expect_ok(t, gpso_err, "create_graphics_pso") do return
-		defer destroy_pso(gpso)
+		defer gpu.destroy_pso(gpso)
 
-		pool, pool_err := create_command_pool(device, .Main, allocator = tracked_alloc)
+		pool, pool_err := gpu.create_command_pool(device, .Main, allocator = tracked_alloc)
 		if !expect_ok(t, pool_err, "create_command_pool") do return
-		defer destroy_command_pool(pool)
+		defer gpu.destroy_command_pool(pool)
 
-		cmd, cmd_err := begin_commands(pool)
+		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands") do return
-		initialize_texture(cmd, tex)
-		if !expect_ok(t, end_commands(cmd), "end_commands") do return
+		gpu.initialize_texture(cmd, tex)
+		if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 
-		pt := Timeline_Point{semaphore = sem, value = 1}
-		if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
-		if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
-		if !expect_ok(t, reset_command_pool(pool), "reset_command_pool") do return
+		pt := gpu.Timeline_Point{semaphore = sem, value = 1}
+		if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+		if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
+		if !expect_ok(t, gpu.reset_command_pool(pool), "reset_command_pool") do return
 
-		destroy_gpu_heap(gpu_heap)
-		destroy_timeline_semaphore(sem)
+		gpu.destroy_gpu_heap(gpu_heap)
+		gpu.destroy_timeline_semaphore(sem)
 	}
 
 	if len(track.allocation_map) > 0 {
@@ -469,53 +517,53 @@ test_tracking_allocator_caller_location :: proc(t: ^testing.T) {
 
 @(test)
 test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	compute_pso, cpso_err := create_compute_pso(device, {
+	compute_pso, cpso_err := gpu.create_compute_pso(device, {
 		code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
 		entry_point = "computeMain",
 	})
 	if !expect_ok(t, cpso_err, "create_compute_pso") do return
-	defer destroy_pso(compute_pso)
+	defer gpu.destroy_pso(compute_pso)
 
-	graphics_pso, gpso_err := create_graphics_pso(device, {
+	graphics_pso, gpso_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 		fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 		color_targets = {{format = .Rgba8_Unorm}},
 		rasterization = {cull = .None},
 	})
 	if !expect_ok(t, gpso_err, "create_graphics_pso") do return
-	defer destroy_pso(graphics_pso)
+	defer gpu.destroy_pso(graphics_pso)
 
-	data_heap, data_err := create_gpu_heap(device, 1024 * 1024, .Cpu_Visible)
+	data_heap, data_err := gpu.create_gpu_heap(device, 1024 * 1024, .Cpu_Visible)
 	if !expect_ok(t, data_err, "create_gpu_heap (data)") do return
-	defer destroy_gpu_heap(data_heap)
+	defer gpu.destroy_gpu_heap(data_heap)
 
-	readback_heap, rb_err := create_gpu_heap(device, 64 * 1024, .Readback)
+	readback_heap, rb_err := gpu.create_gpu_heap(device, 64 * 1024, .Readback)
 	if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback_heap)
+	defer gpu.destroy_gpu_heap(readback_heap)
 
-	tex_heap, th_err := create_texture_heap(device, 8 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 8 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
-	tex_desc_heap, tdh_err := create_texture_descriptor_heap(device, 8)
+	tex_desc_heap, tdh_err := gpu.create_texture_descriptor_heap(device, 8)
 	if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
-	defer destroy_texture_descriptor_heap(tex_desc_heap)
+	defer gpu.destroy_texture_descriptor_heap(tex_desc_heap)
 
-	smp_desc_heap, sdh_err := create_sampler_descriptor_heap(device, 4)
+	smp_desc_heap, sdh_err := gpu.create_sampler_descriptor_heap(device, 4)
 	if !expect_ok(t, sdh_err, "create_sampler_descriptor_heap") do return
-	defer destroy_sampler_descriptor_heap(smp_desc_heap)
+	defer gpu.destroy_sampler_descriptor_heap(smp_desc_heap)
 
-	timeline, tl_err := create_timeline_semaphore(device)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
+	defer gpu.destroy_command_pool(pool)
 
 	TEX_W :: 4
 	TEX_H :: 4
@@ -528,7 +576,7 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 		usage  = {.Storage, .Sampled, .Transfer_Source},
 	})
 	if !expect_ok(t, st_err, "create storage_tex") do return
-	defer destroy_texture(storage_tex)
+	defer gpu.destroy_texture(storage_tex)
 
 	sampled_tex, smp_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -536,7 +584,7 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 		usage  = {.Sampled, .Transfer_Destination},
 	})
 	if !expect_ok(t, smp_err, "create sampled_tex") do return
-	defer destroy_texture(sampled_tex)
+	defer gpu.destroy_texture(sampled_tex)
 
 	color_tex, col_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -544,32 +592,32 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 		usage  = {.Color_Attachment, .Transfer_Source},
 	})
 	if !expect_ok(t, col_err, "create color_tex") do return
-	defer destroy_texture(color_tex)
+	defer gpu.destroy_texture(color_tex)
 
-	color_view, view_err := create_render_view(color_tex)
+	color_view, view_err := gpu.create_render_view(color_tex)
 	if !expect_ok(t, view_err, "create_render_view") do return
-	defer destroy_render_view(color_view)
+	defer gpu.destroy_render_view(color_view)
 
 	// Exercise write and slot overwrite (including .Storage -> .Sampled in the unified namespace).
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, storage_tex, .Storage), "write tex 0") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write tex 1") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 2, sampled_tex, .Sampled), "write tex 2") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 3, storage_tex, .Sampled), "write tex 3") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, sampled_tex, .Sampled), "overwrite tex 0") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 0, storage_tex, .Storage), "write tex 0") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write tex 1") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 2, sampled_tex, .Sampled), "write tex 2") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 3, storage_tex, .Sampled), "write tex 3") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 0, sampled_tex, .Sampled), "overwrite tex 0") do return
 
-	if !expect_ok(t, write_sampler_descriptor(smp_desc_heap, 0, {
+	if !expect_ok(t, gpu.write_sampler_descriptor(smp_desc_heap, 0, {
 		min_filter = .Nearest,
 		mag_filter = .Nearest,
 		address_u  = .Clamp_To_Edge,
 		address_v  = .Clamp_To_Edge,
 	}), "write smp 0") { return }
-	if !expect_ok(t, write_sampler_descriptor(smp_desc_heap, 2, {
+	if !expect_ok(t, gpu.write_sampler_descriptor(smp_desc_heap, 2, {
 		min_filter = .Nearest,
 		mag_filter = .Nearest,
 		address_u  = .Clamp_To_Edge,
 		address_v  = .Clamp_To_Edge,
 	}), "write smp 2") { return }
-	if !expect_ok(t, write_sampler_descriptor(smp_desc_heap, 0, {min_filter = .Linear, mag_filter = .Linear}), "overwrite smp 0") do return
+	if !expect_ok(t, gpu.write_sampler_descriptor(smp_desc_heap, 0, {min_filter = .Linear, mag_filter = .Linear}), "overwrite smp 0") do return
 
 	// Prepare GPU buffers using Slice(T) and Ptr(T) directly.
 	data_cursor := Test_Linear_Cursor{mem = data_heap.range}
@@ -616,25 +664,25 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 	rb_values := test_alloc_slice(&rb_cursor, u32, PIXEL_COUNT)
 
 	// Record compute + offscreen graphics render pass + readback on .Main.
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
 
-	initialize_texture(cmd, storage_tex)
-	initialize_texture(cmd, sampled_tex)
-	initialize_texture(cmd, color_tex)
+	gpu.initialize_texture(cmd, storage_tex)
+	gpu.initialize_texture(cmd, sampled_tex)
+	gpu.initialize_texture(cmd, color_tex)
 
-	copy_memory_to_texture(cmd, upload_pixels, sampled_tex)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
+	gpu.copy_memory_to_texture(cmd, upload_pixels, sampled_tex)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
 
-	set_texture_descriptor_heap(cmd, tex_desc_heap)
-	bind_pso(cmd, compute_pso)
-	dispatch(cmd, compute_root, {1, 1, 1})
+	gpu.set_texture_descriptor_heap(cmd, tex_desc_heap)
+	gpu.bind_pso(cmd, compute_pso)
+	gpu.dispatch(cmd, compute_root, {1, 1, 1})
 
-	barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment, .Transfer, .Host}, {.Shader_Read, .Transfer_Read, .Host_Read})
-	copy_memory(cmd, values, rb_values)
+	gpu.barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment, .Transfer, .Host}, {.Shader_Read, .Transfer_Read, .Host_Read})
+	gpu.copy_memory(cmd, values, rb_values)
 
-	set_sampler_descriptor_heap(cmd, smp_desc_heap)
-	begin_render_pass(cmd, {
+	gpu.set_sampler_descriptor_heap(cmd, smp_desc_heap)
+	gpu.begin_render_pass(cmd, {
 		colors = {{
 			render_view = color_view,
 			load        = .Clear,
@@ -642,19 +690,19 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 			clear       = {0.0, 0.0, 0.0, 1.0},
 		}},
 	})
-	bind_pso(cmd, graphics_pso)
-	draw_indexed(cmd, gfx_root, index_slice)
-	end_render_pass(cmd)
+	gpu.bind_pso(cmd, graphics_pso)
+	gpu.draw_indexed(cmd, gfx_root, index_slice)
+	gpu.end_render_pass(cmd)
 
-	barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
-	copy_texture_to_memory(cmd, color_tex, rb_pixels)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	gpu.barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_texture_to_memory(cmd, color_tex, rb_pixels)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
 
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 
-	point := Timeline_Point{semaphore = timeline, value = 1}
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = point}, .Main), "submit") do return
-	if !expect_ok(t, wait_timeline(point), "wait_timeline") do return
+	point := gpu.Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = point}, .Main), "submit") do return
+	if !expect_ok(t, gpu.wait_timeline(point), "wait_timeline") do return
 
 	// Validate compute buffer results (both direct and via typed copy_memory readback).
 	for i in 0 ..< PIXEL_COUNT {
@@ -693,12 +741,12 @@ test_spirv_bda_mali_safety :: proc(t: ^testing.T) {
 		TEST_SHADER_FS_SPV_WORDS,
 	}
 	for pkg_words, shader_idx in shaders {
-		heap_spv, buffer_spv, is_pkg, valid := unpack_shader_package(slice.to_bytes(pkg_words))
+		heap_spv, buffer_spv, is_pkg, valid := test_unpack_shader_package(slice.to_bytes(pkg_words))
 		testing.expect(t, is_pkg && valid && len(heap_spv) > 0 && len(buffer_spv) > 0, "valid dual-backend WVKS shader package")
 		if !valid do continue
-		testing.expect(t, !spirv_uses_descriptor_heap(buffer_spv), "descriptor_buffer variant must not use SPV_EXT_descriptor_heap")
+		testing.expect(t, !test_spirv_uses_descriptor_heap(buffer_spv), "descriptor_buffer variant must not use SPV_EXT_descriptor_heap")
 		if shader_idx == 0 || shader_idx == 3 {
-			testing.expect(t, spirv_uses_descriptor_heap(heap_spv), "compute/fragment heap variant must use SPV_EXT_descriptor_heap")
+			testing.expect(t, test_spirv_uses_descriptor_heap(heap_spv), "compute/fragment heap variant must use SPV_EXT_descriptor_heap")
 		}
 		variants := [2][]byte{heap_spv, buffer_spv}
 		for spv_bytes in variants {
@@ -766,19 +814,19 @@ test_spirv_bda_mali_safety :: proc(t: ^testing.T) {
 g_worker_errors: i32
 
 @(private = "file")
-record_worker_error :: proc(err: Error) {
+record_worker_error :: proc(err: gpu.Error) {
 	if err == nil do return
 	intrinsics.atomic_add(&g_worker_errors, 1)
 	buf: [512]byte
-	fmt.eprintfln("[wvk worker error] %s", format_error(err, buf[:]))
+	fmt.eprintfln("[wvk worker error] %s", gpu.format_error(err, buf[:]))
 }
 
 @(private = "file")
 Descriptor_Worker_Args :: struct {
-	tex_heap:     ^Texture_Descriptor_Heap,
-	smp_heap:     ^Sampler_Descriptor_Heap,
-	storage_tex:  ^Texture,
-	sampled_tex:  ^Texture,
+	tex_heap:     ^gpu.Texture_Descriptor_Heap,
+	smp_heap:     ^gpu.Sampler_Descriptor_Heap,
+	storage_tex:  ^gpu.Texture,
+	sampled_tex:  ^gpu.Texture,
 	tex_base:     u32,
 	smp_base:     u32,
 	write_target: bool,
@@ -789,13 +837,13 @@ descriptor_writer_worker :: proc(args: Descriptor_Worker_Args) {
 	for iter in 0 ..< 16 {
 		for offset: u32 = 0; offset < 4; offset += 1 {
 			tex := args.sampled_tex
-			kind := Texture_Descriptor_Type.Sampled
+			kind := gpu.Texture_Descriptor_Type.Sampled
 			if args.write_target && offset == 2 {
 				tex = args.storage_tex
 				kind = .Storage
 			}
-			record_worker_error(write_texture_descriptor(args.tex_heap, args.tex_base + offset, tex, kind))
-			record_worker_error(write_sampler_descriptor(args.smp_heap, args.smp_base + (offset & 1), {
+			record_worker_error(gpu.write_texture_descriptor(args.tex_heap, args.tex_base + offset, tex, kind))
+			record_worker_error(gpu.write_sampler_descriptor(args.smp_heap, args.smp_base + (offset & 1), {
 				min_filter = .Nearest if (iter & 1) == 0 else .Linear,
 				mag_filter = .Nearest if (iter & 1) == 0 else .Linear,
 			}))
@@ -805,41 +853,41 @@ descriptor_writer_worker :: proc(args: Descriptor_Worker_Args) {
 
 @(private = "file")
 Concurrent_Submit_Args :: struct {
-	device:   ^Device,
-	queue:    Queue,
-	timeline: ^Timeline_Semaphore,
+	device:   ^gpu.Device,
+	queue:    gpu.Queue,
+	timeline: ^gpu.Timeline_Semaphore,
 	base_val: u64,
 }
 
 @(private = "file")
 concurrent_submit_worker :: proc(args: Concurrent_Submit_Args) {
-	pool, err := create_command_pool(args.device, args.queue)
+	pool, err := gpu.create_command_pool(args.device, args.queue)
 	if err != nil {
 		record_worker_error(err)
 		return
 	}
-	defer destroy_command_pool(pool)
+	defer gpu.destroy_command_pool(pool)
 
 	for iter: u64 = 0; iter < 8; iter += 1 {
-		cmd, b_err := begin_commands(pool)
+		cmd, b_err := gpu.begin_commands(pool)
 		if b_err != nil {
 			record_worker_error(b_err)
 			return
 		}
-		if e_err := end_commands(cmd); e_err != nil {
+		if e_err := gpu.end_commands(cmd); e_err != nil {
 			record_worker_error(e_err)
 			return
 		}
-		pt := Timeline_Point{semaphore = args.timeline, value = args.base_val + iter}
-		if s_err := submit(args.device, {commands = {cmd}, completion = pt}, args.queue); s_err != nil {
+		pt := gpu.Timeline_Point{semaphore = args.timeline, value = args.base_val + iter}
+		if s_err := gpu.submit(args.device, {commands = {cmd}, completion = pt}, args.queue); s_err != nil {
 			record_worker_error(s_err)
 			return
 		}
-		if w_err := wait_timeline(pt); w_err != nil {
+		if w_err := gpu.wait_timeline(pt); w_err != nil {
 			record_worker_error(w_err)
 			return
 		}
-		if r_err := reset_command_pool(pool); r_err != nil {
+		if r_err := gpu.reset_command_pool(pool); r_err != nil {
 			record_worker_error(r_err)
 			return
 		}
@@ -850,11 +898,11 @@ concurrent_submit_worker :: proc(args: Concurrent_Submit_Args) {
 test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 	intrinsics.atomic_store(&g_worker_errors, 0)
 
-	device, err := create_device({timestamp_query_count = 64})
+	device, err := gpu.create_device({timestamp_query_count = 64})
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	caps := get_device_caps(device)
+	caps := gpu.get_device_caps(device)
 	testing.expect(t, len(caps.device_name) > 0, "device_name should be non-empty")
 	when WVK_DISABLE_MULTI_QUEUE {
 		testing.expect(t, !caps.has_dedicated_compute_queue, "WVK_DISABLE_MULTI_QUEUE must disable dedicated compute queue")
@@ -862,28 +910,28 @@ test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 		testing.expect_value(t, caps.copy_texture_granularity, [3]u32{1, 1, 1})
 	}
 
-	compute_pso, cpso_err := create_compute_pso(device, {
+	compute_pso, cpso_err := gpu.create_compute_pso(device, {
 		code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
 		entry_point = "computeMain",
 	})
 	if !expect_ok(t, cpso_err, "create_compute_pso") do return
-	defer destroy_pso(compute_pso)
+	defer gpu.destroy_pso(compute_pso)
 
-	staging_heap, sh_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+	staging_heap, sh_err := gpu.create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
 	if !expect_ok(t, sh_err, "create_gpu_heap (staging)") do return
-	defer destroy_gpu_heap(staging_heap)
+	defer gpu.destroy_gpu_heap(staging_heap)
 
-	gpu_heap, gh_err := create_gpu_heap(device, 64 * 1024, .Gpu_Only)
+	gpu_heap, gh_err := gpu.create_gpu_heap(device, 64 * 1024, .Gpu_Only)
 	if !expect_ok(t, gh_err, "create_gpu_heap (gpu_only)") do return
-	defer destroy_gpu_heap(gpu_heap)
+	defer gpu.destroy_gpu_heap(gpu_heap)
 
-	readback_heap, rb_err := create_gpu_heap(device, 64 * 1024, .Readback)
+	readback_heap, rb_err := gpu.create_gpu_heap(device, 64 * 1024, .Readback)
 	if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback_heap)
+	defer gpu.destroy_gpu_heap(readback_heap)
 
-	tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 4 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
 	TEX_W :: 4
 	TEX_H :: 4
@@ -896,7 +944,7 @@ test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 		usage  = {.Storage, .Transfer_Source},
 	})
 	if !expect_ok(t, st_err, "create storage_tex") do return
-	defer destroy_texture(storage_tex)
+	defer gpu.destroy_texture(storage_tex)
 
 	sampled_tex, smp_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -904,15 +952,15 @@ test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 		usage  = {.Sampled, .Transfer_Destination},
 	})
 	if !expect_ok(t, smp_err, "create sampled_tex") do return
-	defer destroy_texture(sampled_tex)
+	defer gpu.destroy_texture(sampled_tex)
 
-	tex_desc_heap, tdh_err := create_texture_descriptor_heap(device, 16)
+	tex_desc_heap, tdh_err := gpu.create_texture_descriptor_heap(device, 16)
 	if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
-	defer destroy_texture_descriptor_heap(tex_desc_heap)
+	defer gpu.destroy_texture_descriptor_heap(tex_desc_heap)
 
-	smp_desc_heap, sdh_err := create_sampler_descriptor_heap(device, 8)
+	smp_desc_heap, sdh_err := gpu.create_sampler_descriptor_heap(device, 8)
 	if !expect_ok(t, sdh_err, "create_sampler_descriptor_heap") do return
-	defer destroy_sampler_descriptor_heap(smp_desc_heap)
+	defer gpu.destroy_sampler_descriptor_heap(smp_desc_heap)
 
 	// Verify concurrent writes targeting disjoint slots on the same descriptor heaps.
 	t0 := thread.create_and_start_with_poly_data(Descriptor_Worker_Args{
@@ -938,17 +986,17 @@ test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 	thread.destroy(t1)
 	testing.expect_value(t, intrinsics.atomic_load(&g_worker_errors), i32(0))
 
-	timeline, tl_err := create_timeline_semaphore(device)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	transfer_pool, tp_err := create_command_pool(device, .Transfer)
+	transfer_pool, tp_err := gpu.create_command_pool(device, .Transfer)
 	if !expect_ok(t, tp_err, "create_command_pool (.Transfer)") do return
-	defer destroy_command_pool(transfer_pool)
+	defer gpu.destroy_command_pool(transfer_pool)
 
-	compute_pool, cp_err := create_command_pool(device, .Compute)
+	compute_pool, cp_err := gpu.create_command_pool(device, .Compute)
 	if !expect_ok(t, cp_err, "create_command_pool (.Compute)") do return
-	defer destroy_command_pool(compute_pool)
+	defer gpu.destroy_command_pool(compute_pool)
 
 	staging_cursor := Test_Linear_Cursor{mem = staging_heap.range}
 	src_values := test_alloc_slice(&staging_cursor, u32, PIXEL_COUNT)
@@ -973,43 +1021,43 @@ test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 	rb_pixels := test_alloc_slice(&rb_cursor, [4]u8, PIXEL_COUNT)
 
 	// Stage 1 (.Transfer): upload staging -> Gpu_Only buffer and initialize storage_tex.
-	cmd_upload, u_err := begin_commands(transfer_pool)
+	cmd_upload, u_err := gpu.begin_commands(transfer_pool)
 	if !expect_ok(t, u_err, "begin_commands (upload)") do return
-	initialize_texture(cmd_upload, storage_tex)
-	copy_memory(cmd_upload, src_values, gpu_values)
-	if !expect_ok(t, end_commands(cmd_upload), "end_commands (upload)") do return
-	if !expect_ok(t, submit(device, {
+	gpu.initialize_texture(cmd_upload, storage_tex)
+	gpu.copy_memory(cmd_upload, src_values, gpu_values)
+	if !expect_ok(t, gpu.end_commands(cmd_upload), "end_commands (upload)") do return
+	if !expect_ok(t, gpu.submit(device, {
 		commands   = {cmd_upload},
 		completion = {semaphore = timeline, value = 1},
 	}, .Transfer), "submit (.Transfer upload)") { return }
 
 	// Stage 2 (.Compute): wait for upload, run compute shader on Gpu_Only buffer & storage_tex.
-	cmd_compute, c_err := begin_commands(compute_pool)
+	cmd_compute, c_err := gpu.begin_commands(compute_pool)
 	if !expect_ok(t, c_err, "begin_commands (compute)") do return
-	set_texture_descriptor_heap(cmd_compute, tex_desc_heap)
-	bind_pso(cmd_compute, compute_pso)
-	dispatch(cmd_compute, compute_root.gpu, {1, 1, 1})
-	if !expect_ok(t, end_commands(cmd_compute), "end_commands (compute)") do return
-	if !expect_ok(t, submit(device, {
+	gpu.set_texture_descriptor_heap(cmd_compute, tex_desc_heap)
+	gpu.bind_pso(cmd_compute, compute_pso)
+	gpu.dispatch(cmd_compute, compute_root.gpu, {1, 1, 1})
+	if !expect_ok(t, gpu.end_commands(cmd_compute), "end_commands (compute)") do return
+	if !expect_ok(t, gpu.submit(device, {
 		commands   = {cmd_compute},
 		waits      = {{semaphore = timeline, value = 1}},
 		completion = {semaphore = timeline, value = 2},
 	}, .Compute), "submit (.Compute)") { return }
 
 	// Stage 3 (.Transfer): wait for compute, copy both buffer and whole-mip texture to Readback heap.
-	cmd_readback, r_err := begin_commands(transfer_pool)
+	cmd_readback, r_err := gpu.begin_commands(transfer_pool)
 	if !expect_ok(t, r_err, "begin_commands (readback)") do return
-	copy_memory(cmd_readback, gpu_values, rb_values)
-	copy_texture_to_memory(cmd_readback, storage_tex, rb_pixels.gpu)
-	barrier(cmd_readback, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-	if !expect_ok(t, end_commands(cmd_readback), "end_commands (readback)") do return
-	if !expect_ok(t, submit(device, {
+	gpu.copy_memory(cmd_readback, gpu_values, rb_values)
+	gpu.copy_texture_to_memory(cmd_readback, storage_tex, rb_pixels.gpu)
+	gpu.barrier(cmd_readback, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	if !expect_ok(t, gpu.end_commands(cmd_readback), "end_commands (readback)") do return
+	if !expect_ok(t, gpu.submit(device, {
 		commands   = {cmd_readback},
 		waits      = {{semaphore = timeline, value = 2}},
 		completion = {semaphore = timeline, value = 3},
 	}, .Transfer), "submit (.Transfer readback)") { return }
 
-	if !expect_ok(t, wait_timeline({semaphore = timeline, value = 3}), "wait_timeline") do return
+	if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = 3}), "wait_timeline") do return
 
 	for i in 0 ..< PIXEL_COUNT {
 		expected := (u32(i) + 10) * 2 + 7
@@ -1024,12 +1072,12 @@ test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 	}
 
 	// Verify concurrent submissions to .Main, .Compute, and .Transfer are safe even when aliased to .Main.
-	sem_a, sa_err := create_timeline_semaphore(device)
+	sem_a, sa_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, sa_err, "create_timeline_semaphore (a)") do return
-	defer destroy_timeline_semaphore(sem_a)
-	sem_b, sb_err := create_timeline_semaphore(device)
+	defer gpu.destroy_timeline_semaphore(sem_a)
+	sem_b, sb_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, sb_err, "create_timeline_semaphore (b)") do return
-	defer destroy_timeline_semaphore(sem_b)
+	defer gpu.destroy_timeline_semaphore(sem_b)
 
 	sub_t0 := thread.create_and_start_with_poly_data(Concurrent_Submit_Args{
 		device   = device,
@@ -1051,18 +1099,18 @@ test_queues_and_cross_queue_timeline :: proc(t: ^testing.T) {
 
 @(private = "file")
 Heap_Churn_Worker_Args :: struct {
-	device: ^Device,
+	device: ^gpu.Device,
 }
 
 @(private = "file")
 heap_churn_worker :: proc(args: Heap_Churn_Worker_Args) {
 	for _ in 0 ..< 32 {
-		h, err := create_gpu_heap(args.device, 4096, .Cpu_Visible)
+		h, err := gpu.create_gpu_heap(args.device, 4096, .Cpu_Visible)
 		if err != nil {
 			record_worker_error(err)
 			continue
 		}
-		destroy_gpu_heap(h)
+		gpu.destroy_gpu_heap(h)
 	}
 }
 
@@ -1070,37 +1118,37 @@ heap_churn_worker :: proc(args: Heap_Churn_Worker_Args) {
 test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 	intrinsics.atomic_store(&g_worker_errors, 0)
 
-	device, err := create_device({timestamp_query_count = 32})
+	device, err := gpu.create_device({timestamp_query_count = 32})
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	compute_pso, cpso_err := create_compute_pso(device, {
+	compute_pso, cpso_err := gpu.create_compute_pso(device, {
 		code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
 		entry_point = "computeMain",
 	})
 	if !expect_ok(t, cpso_err, "create_compute_pso") do return
-	defer destroy_pso(compute_pso)
+	defer gpu.destroy_pso(compute_pso)
 
-	graphics_pso, gpso_err := create_graphics_pso(device, {
+	graphics_pso, gpso_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 		fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 		color_targets = {{format = .Rgba8_Unorm}},
 		rasterization = {cull = .None},
 	})
 	if !expect_ok(t, gpso_err, "create_graphics_pso") do return
-	defer destroy_pso(graphics_pso)
+	defer gpu.destroy_pso(graphics_pso)
 
-	data_heap, dh_err := create_gpu_heap(device, 128 * 1024, .Cpu_Visible)
+	data_heap, dh_err := gpu.create_gpu_heap(device, 128 * 1024, .Cpu_Visible)
 	if !expect_ok(t, dh_err, "create_gpu_heap (data)") do return
-	defer destroy_gpu_heap(data_heap)
+	defer gpu.destroy_gpu_heap(data_heap)
 
-	readback_heap, rb_err := create_gpu_heap(device, 64 * 1024, .Readback)
+	readback_heap, rb_err := gpu.create_gpu_heap(device, 64 * 1024, .Readback)
 	if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback_heap)
+	defer gpu.destroy_gpu_heap(readback_heap)
 
-	tex_heap, th_err := create_texture_heap(device, 8 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 8 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
 	TEX_W :: 4
 	TEX_H :: 4
@@ -1113,7 +1161,7 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 		usage  = {.Storage, .Sampled, .Transfer_Source},
 	})
 	if !expect_ok(t, st_err, "create storage_tex") do return
-	defer destroy_texture(storage_tex)
+	defer gpu.destroy_texture(storage_tex)
 
 	sampled_tex, smp_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -1121,7 +1169,7 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 		usage  = {.Sampled, .Transfer_Destination},
 	})
 	if !expect_ok(t, smp_err, "create sampled_tex") do return
-	defer destroy_texture(sampled_tex)
+	defer gpu.destroy_texture(sampled_tex)
 
 	color_tex, col_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -1129,26 +1177,26 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 		usage  = {.Color_Attachment, .Transfer_Source},
 	})
 	if !expect_ok(t, col_err, "create color_tex") do return
-	defer destroy_texture(color_tex)
+	defer gpu.destroy_texture(color_tex)
 
-	color_view, view_err := create_render_view(color_tex)
+	color_view, view_err := gpu.create_render_view(color_tex)
 	if !expect_ok(t, view_err, "create_render_view") do return
-	defer destroy_render_view(color_view)
+	defer gpu.destroy_render_view(color_view)
 
 	// Unified texture descriptor namespace: verify overwrite (.Storage -> .Sampled at slot 0) and distinct slots.
-	tex_desc_heap, tdh_err := create_texture_descriptor_heap(device, 8)
+	tex_desc_heap, tdh_err := gpu.create_texture_descriptor_heap(device, 8)
 	if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
-	defer destroy_texture_descriptor_heap(tex_desc_heap)
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, storage_tex, .Storage), "write storage 0") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, sampled_tex, .Sampled), "overwrite slot 0 with sampled") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write storage 1") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 2, storage_tex, .Sampled), "write storage sampled 2") do return
+	defer gpu.destroy_texture_descriptor_heap(tex_desc_heap)
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 0, storage_tex, .Storage), "write storage 0") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 0, sampled_tex, .Sampled), "overwrite slot 0 with sampled") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write storage 1") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 2, storage_tex, .Sampled), "write storage sampled 2") do return
 
 	// Anisotropic sampler clamped to device maxSamplerAnisotropy.
-	smp_desc_heap, sdh_err := create_sampler_descriptor_heap(device, 4)
+	smp_desc_heap, sdh_err := gpu.create_sampler_descriptor_heap(device, 4)
 	if !expect_ok(t, sdh_err, "create_sampler_descriptor_heap") do return
-	defer destroy_sampler_descriptor_heap(smp_desc_heap)
-	if !expect_ok(t, write_sampler_descriptor(smp_desc_heap, 0, {
+	defer gpu.destroy_sampler_descriptor_heap(smp_desc_heap)
+	if !expect_ok(t, gpu.write_sampler_descriptor(smp_desc_heap, 0, {
 		min_filter  = .Linear,
 		mag_filter  = .Linear,
 		anisotropic = true,
@@ -1193,37 +1241,38 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 	rb_pixels := test_alloc_slice(&rb_cursor, [4]u8, PIXEL_COUNT)
 	rb_values := test_alloc_slice(&rb_cursor, u32, PIXEL_COUNT)
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
 	// Exercise concurrent create/destroy_gpu_heap while recording buffer_map_resolve commands.
 	churn_thread := thread.create_and_start_with_poly_data(Heap_Churn_Worker_Args{device = device}, heap_churn_worker)
 
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
 	ts_start, ts_end: u64
-	write_timestamp(cmd, &ts_start)
-	initialize_texture(cmd, storage_tex)
-	initialize_texture(cmd, sampled_tex)
-	initialize_texture(cmd, color_tex)
-	copy_memory_to_texture(cmd, upload_pixels.gpu, sampled_tex)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
+	gpu.write_timestamp(cmd, &ts_start)
+	gpu.initialize_texture(cmd, storage_tex)
+	gpu.initialize_texture(cmd, sampled_tex)
+	gpu.initialize_texture(cmd, color_tex)
+	gpu.copy_memory_to_texture(cmd, upload_pixels.gpu, sampled_tex)
+	gpu.barrier(cmd, {.Host}, {.Host_Write}, {.Dispatch_Indirect, .Compute}, {.Indirect_Read, .Descriptor_Read})
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
 
-	set_texture_descriptor_heap(cmd, tex_desc_heap)
-	set_sampler_descriptor_heap(cmd, smp_desc_heap)
-	bind_pso(cmd, compute_pso)
-	dispatch(cmd, compute_root.gpu, {1, 1, 1})
+	gpu.set_texture_descriptor_heap(cmd, tex_desc_heap)
+	gpu.set_sampler_descriptor_heap(cmd, smp_desc_heap)
+	gpu.bind_pso(cmd, compute_pso)
+	gpu.dispatch(cmd, compute_root.gpu, {1, 1, 1})
 
-	barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment, .Transfer}, {.Shader_Read, .Transfer_Read})
+	gpu.barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment, .Transfer}, {.Shader_Read, .Transfer_Read})
 	for _ in 0 ..< 16 {
-		copy_memory(cmd, values, rb_values)
+		gpu.copy_memory(cmd, values, rb_values)
 	}
 
-	begin_render_pass(cmd, {
+	gpu.begin_render_pass(cmd, {
 		colors = {{
 			render_view = color_view,
 			load        = .Clear,
@@ -1231,23 +1280,23 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 			clear       = {0.0, 0.0, 0.0, 1.0},
 		}},
 	})
-	bind_pso(cmd, graphics_pso)
-	draw_indexed(cmd, gfx_root.gpu, index_slice)
-	end_render_pass(cmd)
+	gpu.bind_pso(cmd, graphics_pso)
+	gpu.draw_indexed(cmd, gfx_root.gpu, index_slice)
+	gpu.end_render_pass(cmd)
 
-	barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
-	copy_texture_to_memory(cmd, color_tex, rb_pixels.gpu)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-	write_timestamp(cmd, &ts_end)
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
+	gpu.barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_texture_to_memory(cmd, color_tex, rb_pixels.gpu)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	gpu.write_timestamp(cmd, &ts_end)
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 
 	thread.join(churn_thread)
 	thread.destroy(churn_thread)
 	testing.expect_value(t, intrinsics.atomic_load(&g_worker_errors), i32(0))
 
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = 1}}, .Main), "submit") do return
-	if !expect_ok(t, wait_timeline({semaphore = timeline, value = 1}), "wait_timeline") do return
-	if !expect_ok(t, read_timestamps(pool), "read_timestamps") do return
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = 1}}, .Main), "submit") do return
+	if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = 1}), "wait_timeline") do return
+	if !expect_ok(t, gpu.read_timestamps(pool), "read_timestamps") do return
 
 	for i in 0 ..< PIXEL_COUNT {
 		px := rb_pixels.cpu[i]
@@ -1260,21 +1309,21 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 
 @(test)
 test_copy_texture_and_subregion :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	upload_heap, uh_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+	upload_heap, uh_err := gpu.create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
 	if !expect_ok(t, uh_err, "create_gpu_heap (upload)") do return
-	defer destroy_gpu_heap(upload_heap)
+	defer gpu.destroy_gpu_heap(upload_heap)
 
-	readback_heap, rb_err := create_gpu_heap(device, 64 * 1024, .Readback)
+	readback_heap, rb_err := gpu.create_gpu_heap(device, 64 * 1024, .Readback)
 	if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback_heap)
+	defer gpu.destroy_gpu_heap(readback_heap)
 
-	tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 4 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
 	tex_cursor := Test_Texture_Cursor{device = device, heap = tex_heap}
 	src_tex, s_err := test_place_texture(&tex_cursor, {
@@ -1283,7 +1332,7 @@ test_copy_texture_and_subregion :: proc(t: ^testing.T) {
 		usage  = {.Transfer_Source, .Transfer_Destination},
 	})
 	if !expect_ok(t, s_err, "create src_tex") do return
-	defer destroy_texture(src_tex)
+	defer gpu.destroy_texture(src_tex)
 
 	dst_tex, d_err := test_place_texture(&tex_cursor, {
 		extent = {4, 4, 1},
@@ -1291,7 +1340,7 @@ test_copy_texture_and_subregion :: proc(t: ^testing.T) {
 		usage  = {.Transfer_Source, .Transfer_Destination},
 	})
 	if !expect_ok(t, d_err, "create dst_tex") do return
-	defer destroy_texture(dst_tex)
+	defer gpu.destroy_texture(dst_tex)
 
 	sub_tex, sub_err := test_place_texture(&tex_cursor, {
 		extent = {2, 2, 1},
@@ -1299,7 +1348,7 @@ test_copy_texture_and_subregion :: proc(t: ^testing.T) {
 		usage  = {.Transfer_Source, .Transfer_Destination},
 	})
 	if !expect_ok(t, sub_err, "create sub_tex") do return
-	defer destroy_texture(sub_tex)
+	defer gpu.destroy_texture(sub_tex)
 
 	up_cursor := Test_Linear_Cursor{mem = upload_heap.range}
 	src_pixels := test_alloc_slice(&up_cursor, [4]u8, 16)
@@ -1314,40 +1363,40 @@ test_copy_texture_and_subregion :: proc(t: ^testing.T) {
 	rb_sub := test_alloc_slice(&rb_cursor, [4]u8, 4)
 
 	// Run texture-to-texture copies on .Transfer queue (valid on both dedicated transfer and .Main fallback).
-	pool, pool_err := create_command_pool(device, .Transfer)
+	pool, pool_err := gpu.create_command_pool(device, .Transfer)
 	if !expect_ok(t, pool_err, "create_command_pool (.Transfer)") do return
-	defer destroy_command_pool(pool)
+	defer gpu.destroy_command_pool(pool)
 
-	timeline, tl_err := create_timeline_semaphore(device)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
 
-	initialize_texture(cmd, src_tex)
-	initialize_texture(cmd, dst_tex)
-	initialize_texture(cmd, sub_tex)
+	gpu.initialize_texture(cmd, src_tex)
+	gpu.initialize_texture(cmd, dst_tex)
+	gpu.initialize_texture(cmd, sub_tex)
 
-	copy_memory_to_texture(cmd, src_pixels, src_tex)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_memory_to_texture(cmd, src_pixels, src_tex)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
 
 	// Full copy src_tex -> dst_tex, plus 2x2 subregion copy from (2, 1) -> sub_tex (0, 0).
-	copy_texture(cmd, src_tex, dst_tex)
-	copy_texture(cmd, src_tex, sub_tex, {
+	gpu.copy_texture(cmd, src_tex, dst_tex)
+	gpu.copy_texture(cmd, src_tex, sub_tex, {
 		src_offset = {2, 1, 0},
 		extent     = {2, 2, 1},
 	})
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
 
-	copy_texture_to_memory(cmd, dst_tex, rb_full)
-	copy_texture_to_memory(cmd, sub_tex, rb_sub)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	gpu.copy_texture_to_memory(cmd, dst_tex, rb_full)
+	gpu.copy_texture_to_memory(cmd, sub_tex, rb_sub)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
 
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
-	pt := Timeline_Point{semaphore = timeline, value = 1}
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Transfer), "submit (.Transfer)") do return
-	if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
+	pt := gpu.Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Transfer), "submit (.Transfer)") do return
+	if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
 
 	for i in 0 ..< 16 {
 		testing.expect_value(t, rb_full.cpu[i], src_pixels.cpu[i])
@@ -1362,11 +1411,11 @@ test_copy_texture_and_subregion :: proc(t: ^testing.T) {
 
 @(test)
 test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	caps := get_device_caps(device)
+	caps := gpu.get_device_caps(device)
 	when WVK_DISABLE_DRAW_INDIRECT_COUNT {
 		testing.expect(t, !caps.draw_indirect_count, "WVK_DISABLE_DRAW_INDIRECT_COUNT should disable draw_indirect_count")
 	}
@@ -1378,26 +1427,26 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	}
 
 	// 1. Primitive_Topology (.Lines, .Points) — always Vulkan 1.3 core.
-	lines_pso, lines_err := create_graphics_pso(device, {
+	lines_pso, lines_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 		fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 		color_targets = {{format = .Rgba8_Unorm}},
 		rasterization = {topology = .Lines, cull = .None},
 	})
 	if !expect_ok(t, lines_err, "create_graphics_pso (.Lines)") do return
-	destroy_pso(lines_pso)
+	gpu.destroy_pso(lines_pso)
 
-	points_pso, points_err := create_graphics_pso(device, {
+	points_pso, points_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(TEST_SHADER_POINTS_VS_SPV_WORDS), entry_point = "pointVertexMain"},
 		fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 		color_targets = {{format = .Rgba8_Unorm}},
 		rasterization = {topology = .Points, cull = .None},
 	})
 	if !expect_ok(t, points_err, "create_graphics_pso (.Points)") do return
-	destroy_pso(points_pso)
+	gpu.destroy_pso(points_pso)
 
 	// 2. Fill_Mode.Wireframe and depth_clamp: succeed when supported, return Unsupported_Error{.Feature_Unsupported} otherwise.
-	wire_pso, wire_err := create_graphics_pso(device, {
+	wire_pso, wire_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 		fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 		color_targets = {{format = .Rgba8_Unorm}},
@@ -1405,14 +1454,14 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	})
 	if caps.fill_mode_non_solid {
 		if !expect_ok(t, wire_err, "create_graphics_pso (.Wireframe)") do return
-		destroy_pso(wire_pso)
+		gpu.destroy_pso(wire_pso)
 	} else {
 		testing.expect(t, wire_pso == nil, "Wireframe PSO must fail when fill_mode_non_solid == false")
-		ue, is_u := wire_err.(Unsupported_Error)
+		ue, is_u := wire_err.(gpu.Unsupported_Error)
 		testing.expect(t, is_u && ue.reason == .Feature_Unsupported, "expected Unsupported_Error{.Feature_Unsupported} for Wireframe")
 	}
 
-	clamp_pso, clamp_err := create_graphics_pso(device, {
+	clamp_pso, clamp_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 		fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 		color_targets = {{format = .Rgba8_Unorm}},
@@ -1420,10 +1469,10 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	})
 	if caps.depth_clamp {
 		if !expect_ok(t, clamp_err, "create_graphics_pso (depth_clamp)") do return
-		destroy_pso(clamp_pso)
+		gpu.destroy_pso(clamp_pso)
 	} else {
 		testing.expect(t, clamp_pso == nil, "depth_clamp PSO must fail when depth_clamp == false")
-		ue, is_u := clamp_err.(Unsupported_Error)
+		ue, is_u := clamp_err.(gpu.Unsupported_Error)
 		testing.expect(t, is_u && ue.reason == .Feature_Unsupported, "expected Unsupported_Error{.Feature_Unsupported} for depth_clamp")
 	}
 
@@ -1432,33 +1481,33 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 		return
 	}
 
-	compute_pso, cpso_err := create_compute_pso(device, {
+	compute_pso, cpso_err := gpu.create_compute_pso(device, {
 		code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
 		entry_point = "computeMain",
 	})
 	if !expect_ok(t, cpso_err, "create_compute_pso") do return
-	defer destroy_pso(compute_pso)
+	defer gpu.destroy_pso(compute_pso)
 
-	graphics_pso, gpso_err := create_graphics_pso(device, {
+	graphics_pso, gpso_err := gpu.create_graphics_pso(device, {
 		vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 		fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 		color_targets = {{format = .Rgba8_Unorm}},
 		rasterization = {cull = .None},
 	})
 	if !expect_ok(t, gpso_err, "create_graphics_pso") do return
-	defer destroy_pso(graphics_pso)
+	defer gpu.destroy_pso(graphics_pso)
 
-	data_heap, dh_err := create_gpu_heap(device, 256 * 1024, .Cpu_Visible)
+	data_heap, dh_err := gpu.create_gpu_heap(device, 256 * 1024, .Cpu_Visible)
 	if !expect_ok(t, dh_err, "create_gpu_heap (data)") do return
-	defer destroy_gpu_heap(data_heap)
+	defer gpu.destroy_gpu_heap(data_heap)
 
-	rb_heap, rbh_err := create_gpu_heap(device, 64 * 1024, .Readback)
+	rb_heap, rbh_err := gpu.create_gpu_heap(device, 64 * 1024, .Readback)
 	if !expect_ok(t, rbh_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(rb_heap)
+	defer gpu.destroy_gpu_heap(rb_heap)
 
-	tex_heap, th_err := create_texture_heap(device, 8 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 8 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
 	TEX_W :: 4
 	TEX_H :: 4
@@ -1471,7 +1520,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 		usage  = {.Storage, .Sampled},
 	})
 	if !expect_ok(t, st_err, "create storage_tex") do return
-	defer destroy_texture(storage_tex)
+	defer gpu.destroy_texture(storage_tex)
 
 	sampled_tex, smp_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -1479,7 +1528,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 		usage  = {.Sampled, .Transfer_Destination},
 	})
 	if !expect_ok(t, smp_err, "create sampled_tex") do return
-	defer destroy_texture(sampled_tex)
+	defer gpu.destroy_texture(sampled_tex)
 
 	color_non_idx, c0_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -1487,7 +1536,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 		usage  = {.Color_Attachment, .Transfer_Source},
 	})
 	if !expect_ok(t, c0_err, "create color_non_idx") do return
-	defer destroy_texture(color_non_idx)
+	defer gpu.destroy_texture(color_non_idx)
 
 	color_idx, c1_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -1495,7 +1544,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 		usage  = {.Color_Attachment, .Transfer_Source},
 	})
 	if !expect_ok(t, c1_err, "create color_idx") do return
-	defer destroy_texture(color_idx)
+	defer gpu.destroy_texture(color_idx)
 
 	color_zero, c2_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
@@ -1503,31 +1552,31 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 		usage  = {.Color_Attachment, .Transfer_Source},
 	})
 	if !expect_ok(t, c2_err, "create color_zero") do return
-	defer destroy_texture(color_zero)
+	defer gpu.destroy_texture(color_zero)
 
-	view_non_idx, v0_err := create_render_view(color_non_idx)
+	view_non_idx, v0_err := gpu.create_render_view(color_non_idx)
 	if !expect_ok(t, v0_err, "create_render_view (non_idx)") do return
-	defer destroy_render_view(view_non_idx)
+	defer gpu.destroy_render_view(view_non_idx)
 
-	view_idx, v1_err := create_render_view(color_idx)
+	view_idx, v1_err := gpu.create_render_view(color_idx)
 	if !expect_ok(t, v1_err, "create_render_view (idx)") do return
-	defer destroy_render_view(view_idx)
+	defer gpu.destroy_render_view(view_idx)
 
-	view_zero, v2_err := create_render_view(color_zero)
+	view_zero, v2_err := gpu.create_render_view(color_zero)
 	if !expect_ok(t, v2_err, "create_render_view (zero)") do return
-	defer destroy_render_view(view_zero)
+	defer gpu.destroy_render_view(view_zero)
 
-	tdh, tdh_err := create_texture_descriptor_heap(device, 4)
+	tdh, tdh_err := gpu.create_texture_descriptor_heap(device, 4)
 	if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
-	defer destroy_texture_descriptor_heap(tdh)
-	if !expect_ok(t, write_texture_descriptor(tdh, 0, sampled_tex, .Sampled), "write sampled 0") do return
-	if !expect_ok(t, write_texture_descriptor(tdh, 1, storage_tex, .Storage), "write storage 1") do return
-	if !expect_ok(t, write_texture_descriptor(tdh, 2, storage_tex, .Sampled), "write storage sampled 2") do return
+	defer gpu.destroy_texture_descriptor_heap(tdh)
+	if !expect_ok(t, gpu.write_texture_descriptor(tdh, 0, sampled_tex, .Sampled), "write sampled 0") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tdh, 1, storage_tex, .Storage), "write storage 1") do return
+	if !expect_ok(t, gpu.write_texture_descriptor(tdh, 2, storage_tex, .Sampled), "write storage sampled 2") do return
 
-	sdh, sdh_err := create_sampler_descriptor_heap(device, 2)
+	sdh, sdh_err := gpu.create_sampler_descriptor_heap(device, 2)
 	if !expect_ok(t, sdh_err, "create_sampler_descriptor_heap") do return
-	defer destroy_sampler_descriptor_heap(sdh)
-	if !expect_ok(t, write_sampler_descriptor(sdh, 0, {min_filter = .Nearest, mag_filter = .Nearest}), "write sampler 0") do return
+	defer gpu.destroy_sampler_descriptor_heap(sdh)
+	if !expect_ok(t, gpu.write_sampler_descriptor(sdh, 0, {min_filter = .Nearest, mag_filter = .Nearest}), "write sampler 0") do return
 
 	data_cursor := Test_Linear_Cursor{mem = data_heap.range}
 	values := test_alloc_slice(&data_cursor, u32, PIXEL_COUNT)
@@ -1580,65 +1629,65 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	rb_idx := test_alloc_slice(&rb_cursor, [4]u8, PIXEL_COUNT)
 	rb_zero := test_alloc_slice(&rb_cursor, [4]u8, PIXEL_COUNT)
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
 
-	initialize_texture(cmd, storage_tex)
-	initialize_texture(cmd, sampled_tex)
-	initialize_texture(cmd, color_non_idx)
-	initialize_texture(cmd, color_idx)
-	initialize_texture(cmd, color_zero)
+	gpu.initialize_texture(cmd, storage_tex)
+	gpu.initialize_texture(cmd, sampled_tex)
+	gpu.initialize_texture(cmd, color_non_idx)
+	gpu.initialize_texture(cmd, color_idx)
+	gpu.initialize_texture(cmd, color_zero)
 
-	copy_memory_to_texture(cmd, upload_pixels, sampled_tex)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
+	gpu.copy_memory_to_texture(cmd, upload_pixels, sampled_tex)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
 
-	set_texture_descriptor_heap(cmd, tdh)
-	set_sampler_descriptor_heap(cmd, sdh)
-	bind_pso(cmd, compute_pso)
-	dispatch(cmd, compute_root, {1, 1, 1})
-	barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment, .Indirect}, {.Shader_Read, .Indirect_Read})
+	gpu.set_texture_descriptor_heap(cmd, tdh)
+	gpu.set_sampler_descriptor_heap(cmd, sdh)
+	gpu.bind_pso(cmd, compute_pso)
+	gpu.dispatch(cmd, compute_root, {1, 1, 1})
+	gpu.barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment, .Indirect}, {.Shader_Read, .Indirect_Read})
 
 	// Pass A: non-indexed draw_indirect_count with count = 1.
-	begin_render_pass(cmd, {
+	gpu.begin_render_pass(cmd, {
 		colors = {{render_view = view_non_idx, load = .Clear, store = .Store, clear = {0, 0, 0, 1}}},
 	})
-	bind_pso(cmd, graphics_pso)
-	draw_indirect_count(cmd, gfx_root, draw_cmds, count_one, 2)
-	end_render_pass(cmd)
+	gpu.bind_pso(cmd, graphics_pso)
+	gpu.draw_indirect_count(cmd, gfx_root, draw_cmds, count_one, 2)
+	gpu.end_render_pass(cmd)
 
 	// Pass B: indexed draw_indexed_indirect_count (Slice overload) with count = 1.
-	begin_render_pass(cmd, {
+	gpu.begin_render_pass(cmd, {
 		colors = {{render_view = view_idx, load = .Clear, store = .Store, clear = {0, 0, 0, 1}}},
 	})
-	bind_pso(cmd, graphics_pso)
-	draw_indexed_indirect_count(cmd, gfx_root, index_slice, idx_cmds, count_one, 2)
-	end_render_pass(cmd)
+	gpu.bind_pso(cmd, graphics_pso)
+	gpu.draw_indexed_indirect_count(cmd, gfx_root, index_slice, idx_cmds, count_one, 2)
+	gpu.end_render_pass(cmd)
 
 	// Pass C: draw_indexed_indirect_count with count = 0 -> must leave clear color untouched.
-	begin_render_pass(cmd, {
+	gpu.begin_render_pass(cmd, {
 		colors = {{render_view = view_zero, load = .Clear, store = .Store, clear = {0, 0, 0, 1}}},
 	})
-	bind_pso(cmd, graphics_pso)
-	draw_indexed_indirect_count(cmd, gfx_root, index_slice, idx_cmds, count_zero, 2)
-	end_render_pass(cmd)
+	gpu.bind_pso(cmd, graphics_pso)
+	gpu.draw_indexed_indirect_count(cmd, gfx_root, index_slice, idx_cmds, count_zero, 2)
+	gpu.end_render_pass(cmd)
 
-	barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
-	copy_texture_to_memory(cmd, color_non_idx, rb_non_idx)
-	copy_texture_to_memory(cmd, color_idx, rb_idx)
-	copy_texture_to_memory(cmd, color_zero, rb_zero)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	gpu.barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_texture_to_memory(cmd, color_non_idx, rb_non_idx)
+	gpu.copy_texture_to_memory(cmd, color_idx, rb_idx)
+	gpu.copy_texture_to_memory(cmd, color_zero, rb_zero)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
 
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
-	pt := Timeline_Point{semaphore = timeline, value = 1}
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
-	if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
+	pt := gpu.Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+	if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
 
 	for i in 0 ..< PIXEL_COUNT {
 		p0 := rb_non_idx.cpu[i]
@@ -1660,7 +1709,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 
 @(private = "file")
 Bump_Atomic_Worker_Args :: struct {
-	bump:        ^Bump_Allocator,
+	bump:        ^gpu.Bump_Allocator,
 	worker_id:   u32,
 	alloc_count: int,
 	succeeded:   ^i32,
@@ -1671,7 +1720,7 @@ Bump_Atomic_Worker_Args :: struct {
 bump_atomic_worker :: proc(args: Bump_Atomic_Worker_Args) {
 	base := uintptr(args.bump.range.ptr)
 	for i in 0 ..< args.alloc_count {
-		s, err := bump_allocate_atomic(args.bump, u32, 4)
+		s, err := gpu.bump_allocate_atomic(args.bump, u32, 4)
 		if err != nil {
 			record_worker_error(err)
 			return
@@ -1688,70 +1737,70 @@ bump_atomic_worker :: proc(args: Bump_Atomic_Worker_Args) {
 test_bump_allocator_typed_and_atomic :: proc(t: ^testing.T) {
 	intrinsics.atomic_store(&g_worker_errors, 0)
 
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
 	// 1. Typed single Ptr, Slice, raw Mem_Ptr, alignment, error handling, reset.
-	cpu_heap, ch_err := create_gpu_heap(device, 4096, .Cpu_Visible)
+	cpu_heap, ch_err := gpu.create_gpu_heap(device, 4096, .Cpu_Visible)
 	if !expect_ok(t, ch_err, "create_gpu_heap (.Cpu_Visible)") do return
-	defer destroy_gpu_heap(cpu_heap)
+	defer gpu.destroy_gpu_heap(cpu_heap)
 
-	bump := Bump_Allocator{range = cpu_heap.range}
+	bump := gpu.Bump_Allocator{range = cpu_heap.range}
 
-	raw_m, raw_err := bump_allocate(&bump, 20)
+	raw_m, raw_err := gpu.bump_allocate(&bump, 20)
 	if !expect_ok(t, raw_err, "bump_allocate (bytes)") do return
 	testing.expect_value(t, raw_m.size, u64(20))
 	testing.expect_value(t, bump.offset, u64(32)) // 16-byte aligned
 
-	p, p_err := bump_allocate(&bump, Test_Compute_Root)
+	p, p_err := gpu.bump_allocate(&bump, Test_Compute_Root)
 	if !expect_ok(t, p_err, "bump_allocate (Ptr)") do return
 	testing.expect_value(t, uintptr(p.ptr) - uintptr(cpu_heap.range.ptr), uintptr(32))
 	testing.expect_value(t, p.size, u64(size_of(Test_Compute_Root)))
 	p.cpu^ = {count = 42, width = 8, height = 8}
 	testing.expect_value(t, p.cpu.count, u32(42))
 
-	s, s_err := bump_allocate(&bump, u32, 8)
+	s, s_err := gpu.bump_allocate(&bump, u32, 8)
 	if !expect_ok(t, s_err, "bump_allocate (Slice)") do return
-	testing.expect_value(t, slice_len(s), 8)
+	testing.expect_value(t, gpu.slice_len(s), 8)
 	testing.expect_value(t, len(s.cpu), 8)
 	for i in 0 ..< 8 do s.cpu[i] = u32(i + 1)
 
 	// Zero-size & Out_Of_Space errors must return Allocation_Error without mutating offset.
 	saved_offset := bump.offset
-	_, z1_err := bump_allocate(&bump, 0)
-	ze1, is_ze1 := z1_err.(Allocation_Error)
+	_, z1_err := gpu.bump_allocate(&bump, 0)
+	ze1, is_ze1 := z1_err.(gpu.Allocation_Error)
 	testing.expect(t, is_ze1 && ze1.kind == .Zero_Size, "bump_allocate(0) must return Allocation_Error{.Zero_Size}")
 
-	_, z2_err := bump_allocate(&bump, u32, 0)
-	ze2, is_ze2 := z2_err.(Allocation_Error)
+	_, z2_err := gpu.bump_allocate(&bump, u32, 0)
+	ze2, is_ze2 := z2_err.(gpu.Allocation_Error)
 	testing.expect(t, is_ze2 && ze2.kind == .Zero_Size, "bump_allocate(u32, 0) must return Allocation_Error{.Zero_Size}")
 
-	_, oom_err := bump_allocate(&bump, 8192)
-	oe, is_oe := oom_err.(Allocation_Error)
+	_, oom_err := gpu.bump_allocate(&bump, 8192)
+	oe, is_oe := oom_err.(gpu.Allocation_Error)
 	testing.expect(t, is_oe && oe.kind == .Out_Of_Space, "oversized bump_allocate must return Allocation_Error{.Out_Of_Space}")
 	testing.expect_value(t, bump.offset, saved_offset)
 
 	// Reset reclaims entire range.
-	bump_reset(&bump)
+	gpu.bump_reset(&bump)
 	testing.expect_value(t, bump.offset, u64(0))
-	full_m, full_err := bump_allocate(&bump, 4096)
+	full_m, full_err := gpu.bump_allocate(&bump, 4096)
 	if !expect_ok(t, full_err, "bump_allocate (full after reset)") do return
 	testing.expect_value(t, full_m.size, u64(4096))
 
 	// 2. .Gpu_Only Bump_Allocator (cpu == nil, slice_len works).
-	gpu_heap, gh_err := create_gpu_heap(device, 4096, .Gpu_Only)
+	gpu_heap, gh_err := gpu.create_gpu_heap(device, 4096, .Gpu_Only)
 	if !expect_ok(t, gh_err, "create_gpu_heap (.Gpu_Only)") do return
-	defer destroy_gpu_heap(gpu_heap)
+	defer gpu.destroy_gpu_heap(gpu_heap)
 
-	gpu_bump := Bump_Allocator{range = gpu_heap.range}
-	gs, gs_err := bump_allocate(&gpu_bump, u32, 16)
+	gpu_bump := gpu.Bump_Allocator{range = gpu_heap.range}
+	gs, gs_err := gpu.bump_allocate(&gpu_bump, u32, 16)
 	if !expect_ok(t, gs_err, "bump_allocate (.Gpu_Only slice)") do return
 	testing.expect(t, gs.cpu == nil, "Gpu_Only bump slice cpu must be nil")
-	testing.expect_value(t, slice_len(gs), 16)
+	testing.expect_value(t, gpu.slice_len(gs), 16)
 
 	// 3. Multi-threaded lock-free bump_allocate_atomic: 4 workers x 32 slices of 16 bytes = 2048 bytes.
-	bump_reset(&bump)
+	gpu.bump_reset(&bump)
 	WORKERS :: 4
 	PER_WORKER :: 32
 	offsets: [WORKERS][PER_WORKER]uintptr
@@ -1794,20 +1843,20 @@ test_heap_allocator_coalescing_and_gpu_use :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	tracked_alloc := mem.tracking_allocator(&track)
 
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
 	// 1. Coalescing, error reporting, safe free, reset, and Tracking_Allocator caller location.
-	small_heap, sh_err := create_gpu_heap(device, 1024, .Cpu_Visible)
+	small_heap, sh_err := gpu.create_gpu_heap(device, 1024, .Cpu_Visible)
 	if !expect_ok(t, sh_err, "create_gpu_heap (1 KiB)") do return
-	defer destroy_gpu_heap(small_heap)
+	defer gpu.destroy_gpu_heap(small_heap)
 
 	{
 		init_line := i32(#line + 1)
-		halloc, init_err := heap_allocator_init(small_heap.range, 16, allocator = tracked_alloc)
+		halloc, init_err := gpu.heap_allocator_init(small_heap.range, 16, allocator = tracked_alloc)
 		if !expect_ok(t, init_err, "heap_allocator_init") do return
-		defer heap_allocator_destroy(&halloc)
+		defer gpu.heap_allocator_destroy(&halloc)
 
 		found_loc := false
 		for _, entry in track.allocation_map {
@@ -1818,111 +1867,111 @@ test_heap_allocator_coalescing_and_gpu_use :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, found_loc, "Tracking_Allocator should attribute Heap_Allocator metadata to caller line")
 
-		a, a_err := heap_allocate(&halloc, 256)
-		b, b_err := heap_allocate(&halloc, 512)
-		c, c_err := heap_allocate(&halloc, 256)
+		a, a_err := gpu.heap_allocate(&halloc, 256)
+		b, b_err := gpu.heap_allocate(&halloc, 512)
+		c, c_err := gpu.heap_allocate(&halloc, 256)
 		if !expect_ok(t, a_err, "heap_allocate A") do return
 		if !expect_ok(t, b_err, "heap_allocate B") do return
 		if !expect_ok(t, c_err, "heap_allocate C") do return
 
 		// Heap is now 100% full (256 + 512 + 256 == 1024).
-		d, d_err := heap_allocate(&halloc, 16)
-		de, is_de := d_err.(Allocation_Error)
+		d, d_err := gpu.heap_allocate(&halloc, 16)
+		de, is_de := d_err.(gpu.Allocation_Error)
 		testing.expect(t, is_de && de.kind == .Out_Of_Space, "full Heap_Allocator must return Allocation_Error{.Out_Of_Space}")
-		testing.expect_value(t, d.token, HEAP_ALLOCATION_INVALID_TOKEN)
+		testing.expect_value(t, d.token, gpu.HEAP_ALLOCATION_INVALID_TOKEN)
 
 		// Safe no-op free on failed and zero-initialized handles.
-		heap_free(&halloc, &d)
-		zero_ptr: Heap_Ptr(u32)
-		heap_free(&halloc, &zero_ptr)
+		gpu.heap_free(&halloc, &d)
+		zero_ptr: gpu.Heap_Ptr(u32)
+		gpu.heap_free(&halloc, &zero_ptr)
 
 		// Free A, C, then B -> must coalesce all three into a single 1024-byte free block.
-		heap_free(&halloc, &a)
-		heap_free(&halloc, &a) // idempotent double-free guard
-		heap_free(&halloc, &c)
-		heap_free(&halloc, &b)
+		gpu.heap_free(&halloc, &a)
+		gpu.heap_free(&halloc, &a) // idempotent double-free guard
+		gpu.heap_free(&halloc, &c)
+		gpu.heap_free(&halloc, &b)
 
-		whole, w_err := heap_allocate(&halloc, 1024)
+		whole, w_err := gpu.heap_allocate(&halloc, 1024)
 		if !expect_ok(t, w_err, "heap_allocate (full coalesced 1024 bytes)") do return
 		testing.expect_value(t, whole.size, u64(1024))
-		heap_free(&halloc, &whole)
+		gpu.heap_free(&halloc, &whole)
 
 		// Zero-size error checks.
-		_, zb_err := heap_allocate(&halloc, 0)
-		zbe, is_zbe := zb_err.(Allocation_Error)
+		_, zb_err := gpu.heap_allocate(&halloc, 0)
+		zbe, is_zbe := zb_err.(gpu.Allocation_Error)
 		testing.expect(t, is_zbe && zbe.kind == .Zero_Size, "heap_allocate(0) must return Allocation_Error{.Zero_Size}")
 
-		_, zs_err := heap_allocate(&halloc, u32, 0)
-		zse, is_zse := zs_err.(Allocation_Error)
+		_, zs_err := gpu.heap_allocate(&halloc, u32, 0)
+		zse, is_zse := zs_err.(gpu.Allocation_Error)
 		testing.expect(t, is_zse && zse.kind == .Zero_Size, "heap_allocate(u32, 0) must return Allocation_Error{.Zero_Size}")
 
 		// heap_reset reclaims everything cleanly.
-		p1, p1_err := heap_allocate(&halloc, u64)
+		p1, p1_err := gpu.heap_allocate(&halloc, u64)
 		if !expect_ok(t, p1_err, "heap_allocate (u64)") do return
 		p1.cpu^ = 0x11223344
-		heap_reset(&halloc)
-		p2, p2_err := heap_allocate(&halloc, 1024)
+		gpu.heap_reset(&halloc)
+		p2, p2_err := gpu.heap_allocate(&halloc, 1024)
 		if !expect_ok(t, p2_err, "heap_allocate (1024 after reset)") do return
-		heap_free(&halloc, &p2)
+		gpu.heap_free(&halloc, &p2)
 	}
 	testing.expect_value(t, len(track.allocation_map), 0)
 	testing.expect_value(t, len(track.bad_free_array), 0)
 
 	// 2. End-to-end GPU copy using Heap_Slice(u32) on .Cpu_Visible, .Gpu_Only, and .Readback.
-	cpu_heap, ch_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+	cpu_heap, ch_err := gpu.create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
 	if !expect_ok(t, ch_err, "create_gpu_heap (cpu)") do return
-	defer destroy_gpu_heap(cpu_heap)
-	gpu_heap, gh_err := create_gpu_heap(device, 64 * 1024, .Gpu_Only)
+	defer gpu.destroy_gpu_heap(cpu_heap)
+	gpu_heap, gh_err := gpu.create_gpu_heap(device, 64 * 1024, .Gpu_Only)
 	if !expect_ok(t, gh_err, "create_gpu_heap (gpu)") do return
-	defer destroy_gpu_heap(gpu_heap)
-	rb_heap, rbh_err := create_gpu_heap(device, 64 * 1024, .Readback)
+	defer gpu.destroy_gpu_heap(gpu_heap)
+	rb_heap, rbh_err := gpu.create_gpu_heap(device, 64 * 1024, .Readback)
 	if !expect_ok(t, rbh_err, "create_gpu_heap (rb)") do return
-	defer destroy_gpu_heap(rb_heap)
+	defer gpu.destroy_gpu_heap(rb_heap)
 
-	cpu_alloc, ca_err := heap_allocator_init(cpu_heap.range, 32)
+	cpu_alloc, ca_err := gpu.heap_allocator_init(cpu_heap.range, 32)
 	if !expect_ok(t, ca_err, "heap_allocator_init (cpu)") do return
-	defer heap_allocator_destroy(&cpu_alloc)
-	gpu_alloc, ga_err := heap_allocator_init(gpu_heap.range, 32)
+	defer gpu.heap_allocator_destroy(&cpu_alloc)
+	gpu_alloc, ga_err := gpu.heap_allocator_init(gpu_heap.range, 32)
 	if !expect_ok(t, ga_err, "heap_allocator_init (gpu)") do return
-	defer heap_allocator_destroy(&gpu_alloc)
-	rb_alloc, ra_err := heap_allocator_init(rb_heap.range, 32)
+	defer gpu.heap_allocator_destroy(&gpu_alloc)
+	rb_alloc, ra_err := gpu.heap_allocator_init(rb_heap.range, 32)
 	if !expect_ok(t, ra_err, "heap_allocator_init (rb)") do return
-	defer heap_allocator_destroy(&rb_alloc)
+	defer gpu.heap_allocator_destroy(&rb_alloc)
 
-	src, src_err := heap_allocate(&cpu_alloc, u32, 32)
+	src, src_err := gpu.heap_allocate(&cpu_alloc, u32, 32)
 	if !expect_ok(t, src_err, "heap_allocate (src)") do return
-	defer heap_free(&cpu_alloc, &src)
+	defer gpu.heap_free(&cpu_alloc, &src)
 
-	mid, mid_err := heap_allocate(&gpu_alloc, u32, 32)
+	mid, mid_err := gpu.heap_allocate(&gpu_alloc, u32, 32)
 	if !expect_ok(t, mid_err, "heap_allocate (mid)") do return
-	defer heap_free(&gpu_alloc, &mid)
+	defer gpu.heap_free(&gpu_alloc, &mid)
 	testing.expect(t, mid.cpu == nil, "Gpu_Only Heap_Slice cpu must be nil")
-	testing.expect_value(t, slice_len(mid.data), 32)
+	testing.expect_value(t, gpu.slice_len(mid.data), 32)
 
-	dst, dst_err := heap_allocate(&rb_alloc, u32, 32)
+	dst, dst_err := gpu.heap_allocate(&rb_alloc, u32, 32)
 	if !expect_ok(t, dst_err, "heap_allocate (dst)") do return
-	defer heap_free(&rb_alloc, &dst)
+	defer gpu.heap_free(&rb_alloc, &dst)
 
 	for i in 0 ..< 32 do src.cpu[i] = u32(i * 3 + 5)
 
-	pool, pool_err := create_command_pool(device, .Transfer)
+	pool, pool_err := gpu.create_command_pool(device, .Transfer)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
-	copy_memory(cmd, src.data, mid.data)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
-	copy_memory(cmd, mid.data, dst.data)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
+	gpu.copy_memory(cmd, src.data, mid.data)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_memory(cmd, mid.data, dst.data)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 
-	pt := Timeline_Point{semaphore = timeline, value = 1}
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Transfer), "submit") do return
-	if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+	pt := gpu.Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Transfer), "submit") do return
+	if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
 
 	for i in 0 ..< 32 {
 		testing.expect_value(t, dst.cpu[i], u32(i * 3 + 5))
@@ -1936,33 +1985,33 @@ test_texture_allocator_and_tracking :: proc(t: ^testing.T) {
 	defer mem.tracking_allocator_destroy(&track)
 	tracked_alloc := mem.tracking_allocator(&track)
 
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	caps := get_device_caps(device)
+	caps := gpu.get_device_caps(device)
 
 	// 1. Reject a Texture_Heap smaller than texture_heap_alignment with Incompatible_Placement.
 	if caps.texture_heap_alignment > 16 {
-		tiny_heap, th_err := create_texture_heap(device, 16)
+		tiny_heap, th_err := gpu.create_texture_heap(device, 16)
 		if !expect_ok(t, th_err, "create_texture_heap (16 B)") do return
-		defer destroy_texture_heap(tiny_heap)
+		defer gpu.destroy_texture_heap(tiny_heap)
 
-		_, bad_init_err := texture_allocator_init(device, tiny_heap, 4)
-		ae, is_ae := bad_init_err.(Allocation_Error)
+		_, bad_init_err := gpu.texture_allocator_init(device, tiny_heap, 4)
+		ae, is_ae := bad_init_err.(gpu.Allocation_Error)
 		testing.expect(t, is_ae && ae.kind == .Incompatible_Placement, "tiny Texture_Heap should return Allocation_Error{.Incompatible_Placement}")
 	}
 
 	// 2. Slot exhaustion, free, reuse, Tracking_Allocator caller location, and GPU copy round-trip.
-	tex_heap, tex_heap_err := create_texture_heap(device, 8 * 1024 * 1024)
+	tex_heap, tex_heap_err := gpu.create_texture_heap(device, 8 * 1024 * 1024)
 	if !expect_ok(t, tex_heap_err, "create_texture_heap (8 MiB)") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
 	{
 		init_line := i32(#line + 1)
-		tex_alloc, ta_err := texture_allocator_init(device, tex_heap, 2, allocator = tracked_alloc)
+		tex_alloc, ta_err := gpu.texture_allocator_init(device, tex_heap, 2, allocator = tracked_alloc)
 		if !expect_ok(t, ta_err, "texture_allocator_init") do return
-		defer texture_allocator_destroy(&tex_alloc)
+		defer gpu.texture_allocator_destroy(&tex_alloc)
 
 		found_loc := false
 		for _, entry in track.allocation_map {
@@ -1973,70 +2022,70 @@ test_texture_allocator_and_tracking :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, found_loc, "Tracking_Allocator should attribute Texture_Allocator metadata to caller line")
 
-		desc := Texture_Desc{
+		desc := gpu.Texture_Desc{
 			extent = {4, 4, 1},
 			format = .Rgba8_Unorm,
 			usage  = {.Transfer_Source, .Transfer_Destination, .Sampled},
 		}
-		t0, t0_err := texture_allocate(&tex_alloc, desc)
+		t0, t0_err := gpu.texture_allocate(&tex_alloc, desc)
 		if !expect_ok(t, t0_err, "texture_allocate (0)") do return
-		defer texture_free(&tex_alloc, &t0)
+		defer gpu.texture_free(&tex_alloc, &t0)
 
-		t1, t1_err := texture_allocate(&tex_alloc, desc)
+		t1, t1_err := gpu.texture_allocate(&tex_alloc, desc)
 		if !expect_ok(t, t1_err, "texture_allocate (1)") do return
-		defer texture_free(&tex_alloc, &t1)
+		defer gpu.texture_free(&tex_alloc, &t1)
 
 		// 3rd live texture exceeds max_textures == 2 -> Allocation_Error{.Out_Of_Space}.
-		t2, t2_err := texture_allocate(&tex_alloc, desc)
-		ae2, is_ae2 := t2_err.(Allocation_Error)
+		t2, t2_err := gpu.texture_allocate(&tex_alloc, desc)
+		ae2, is_ae2 := t2_err.(gpu.Allocation_Error)
 		testing.expect(t, is_ae2 && ae2.kind == .Out_Of_Space && t2.texture == nil, "exceeding max_textures must return Allocation_Error{.Out_Of_Space}")
-		texture_free(&tex_alloc, &t2) // safe no-op
+		gpu.texture_free(&tex_alloc, &t2) // safe no-op
 
 		// Free t1 and reallocate -> must succeed cleanly.
-		texture_free(&tex_alloc, &t1)
-		texture_free(&tex_alloc, &t1) // idempotent double-free guard
-		t1, t1_err = texture_allocate(&tex_alloc, desc)
+		gpu.texture_free(&tex_alloc, &t1)
+		gpu.texture_free(&tex_alloc, &t1) // idempotent double-free guard
+		t1, t1_err = gpu.texture_allocate(&tex_alloc, desc)
 		if !expect_ok(t, t1_err, "texture_allocate (reused slot)") do return
 
 		// Quick GPU upload -> copy_texture -> readback proving placed textures are valid and disjoint.
-		up_heap, uh_err := create_gpu_heap(device, 4096, .Cpu_Visible)
+		up_heap, uh_err := gpu.create_gpu_heap(device, 4096, .Cpu_Visible)
 		if !expect_ok(t, uh_err, "create_gpu_heap (up)") do return
-		defer destroy_gpu_heap(up_heap)
-		rb_heap, rbh_err := create_gpu_heap(device, 4096, .Readback)
+		defer gpu.destroy_gpu_heap(up_heap)
+		rb_heap, rbh_err := gpu.create_gpu_heap(device, 4096, .Readback)
 		if !expect_ok(t, rbh_err, "create_gpu_heap (rb)") do return
-		defer destroy_gpu_heap(rb_heap)
+		defer gpu.destroy_gpu_heap(rb_heap)
 
-		up_bump := Bump_Allocator{range = up_heap.range}
-		src_px, sp_err := bump_allocate(&up_bump, [4]u8, 16)
+		up_bump := gpu.Bump_Allocator{range = up_heap.range}
+		src_px, sp_err := gpu.bump_allocate(&up_bump, [4]u8, 16)
 		if !expect_ok(t, sp_err, "bump_allocate (src_px)") do return
 		for i in 0 ..< 16 do src_px.cpu[i] = {u8(i * 15), 80, 200, 255}
 
-		rb_bump := Bump_Allocator{range = rb_heap.range}
-		dst_px, dp_err := bump_allocate(&rb_bump, [4]u8, 16)
+		rb_bump := gpu.Bump_Allocator{range = rb_heap.range}
+		dst_px, dp_err := gpu.bump_allocate(&rb_bump, [4]u8, 16)
 		if !expect_ok(t, dp_err, "bump_allocate (dst_px)") do return
 
-		pool, pool_err := create_command_pool(device, .Main)
+		pool, pool_err := gpu.create_command_pool(device, .Main)
 		if !expect_ok(t, pool_err, "create_command_pool") do return
-		defer destroy_command_pool(pool)
-		timeline, tl_err := create_timeline_semaphore(device)
+		defer gpu.destroy_command_pool(pool)
+		timeline, tl_err := gpu.create_timeline_semaphore(device)
 		if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-		defer destroy_timeline_semaphore(timeline)
+		defer gpu.destroy_timeline_semaphore(timeline)
 
-		cmd, cmd_err := begin_commands(pool)
+		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands") do return
-		initialize_texture(cmd, t0.texture)
-		initialize_texture(cmd, t1.texture)
-		copy_memory_to_texture(cmd, src_px, t0.texture)
-		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
-		copy_texture(cmd, t0.texture, t1.texture)
-		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
-		copy_texture_to_memory(cmd, t1.texture, dst_px)
-		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-		if !expect_ok(t, end_commands(cmd), "end_commands") do return
+		gpu.initialize_texture(cmd, t0.texture)
+		gpu.initialize_texture(cmd, t1.texture)
+		gpu.copy_memory_to_texture(cmd, src_px, t0.texture)
+		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+		gpu.copy_texture(cmd, t0.texture, t1.texture)
+		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+		gpu.copy_texture_to_memory(cmd, t1.texture, dst_px)
+		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 
-		pt := Timeline_Point{semaphore = timeline, value = 1}
-		if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
-		if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+		pt := gpu.Timeline_Point{semaphore = timeline, value = 1}
+		if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+		if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
 
 		for i in 0 ..< 16 {
 			testing.expect_value(t, dst_px.cpu[i], src_px.cpu[i])
@@ -2048,89 +2097,89 @@ test_texture_allocator_and_tracking :: proc(t: ^testing.T) {
 
 @(test)
 test_barrier_batching_and_texture_aliasing :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 4 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
 	// Place two textures at the EXACT same offset (0) in one Texture_Heap to exercise aliased reinitialization.
-	desc_a := Texture_Desc{
+	desc_a := gpu.Texture_Desc{
 		extent = {8, 8, 1},
 		format = .Rgba8_Unorm,
 		usage  = {.Transfer_Source, .Transfer_Destination, .Sampled},
 	}
-	desc_b := Texture_Desc{
+	desc_b := gpu.Texture_Desc{
 		extent = {4, 4, 1},
 		format = .Rgba8_Unorm,
 		usage  = {.Transfer_Source, .Transfer_Destination, .Sampled},
 	}
-	tex_a, ta_err := create_texture(device, desc_a, tex_heap, 0)
+	tex_a, ta_err := gpu.create_texture(device, desc_a, tex_heap, 0)
 	if !expect_ok(t, ta_err, "create_texture (alias A)") do return
-	defer destroy_texture(tex_a)
+	defer gpu.destroy_texture(tex_a)
 
-	tex_b, tb_err := create_texture(device, desc_b, tex_heap, 0)
+	tex_b, tb_err := gpu.create_texture(device, desc_b, tex_heap, 0)
 	if !expect_ok(t, tb_err, "create_texture (alias B)") do return
-	defer destroy_texture(tex_b)
+	defer gpu.destroy_texture(tex_b)
 
-	staging, sh_err := create_gpu_heap(device, 4096, .Cpu_Visible)
+	staging, sh_err := gpu.create_gpu_heap(device, 4096, .Cpu_Visible)
 	if !expect_ok(t, sh_err, "create_gpu_heap (staging)") do return
-	defer destroy_gpu_heap(staging)
+	defer gpu.destroy_gpu_heap(staging)
 
-	readback, rh_err := create_gpu_heap(device, 4096, .Readback)
+	readback, rh_err := gpu.create_gpu_heap(device, 4096, .Readback)
 	if !expect_ok(t, rh_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback)
+	defer gpu.destroy_gpu_heap(readback)
 
-	up_bump := Bump_Allocator{range = staging.range}
-	src_a, sa_err := bump_allocate(&up_bump, [4]u8, 64)
+	up_bump := gpu.Bump_Allocator{range = staging.range}
+	src_a, sa_err := gpu.bump_allocate(&up_bump, [4]u8, 64)
 	if !expect_ok(t, sa_err, "bump_allocate (src_a)") do return
-	src_b, sb_err := bump_allocate(&up_bump, [4]u8, 16)
+	src_b, sb_err := gpu.bump_allocate(&up_bump, [4]u8, 16)
 	if !expect_ok(t, sb_err, "bump_allocate (src_b)") do return
 	for i in 0 ..< 64 do src_a.cpu[i] = {10, 20, 30, 255}
 	for i in 0 ..< 16 do src_b.cpu[i] = {200, 150, 90, 255}
 
-	rb_bump := Bump_Allocator{range = readback.range}
-	dst_a, da_err := bump_allocate(&rb_bump, [4]u8, 64)
+	rb_bump := gpu.Bump_Allocator{range = readback.range}
+	dst_a, da_err := gpu.bump_allocate(&rb_bump, [4]u8, 64)
 	if !expect_ok(t, da_err, "bump_allocate (dst_a)") do return
-	dst_b, db_err := bump_allocate(&rb_bump, [4]u8, 16)
+	dst_b, db_err := gpu.bump_allocate(&rb_bump, [4]u8, 16)
 	if !expect_ok(t, db_err, "bump_allocate (dst_b)") do return
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
 
 	// 1. Initialize alias A, upload, test consecutive batched barriers before readback.
-	initialize_texture(cmd, tex_a)
-	copy_memory_to_texture(cmd, src_a, tex_a)
+	gpu.initialize_texture(cmd, tex_a)
+	gpu.copy_memory_to_texture(cmd, src_a, tex_a)
 	// Consecutive barrier() calls must merge into one VkMemoryBarrier2 before copy_texture_to_memory.
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute}, {.Shader_Read})
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute}, {.Shader_Read})
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
 	testing.expect(t, cmd.pending_barrier.sType == .MEMORY_BARRIER_2, "barriers should remain batched until an action command")
-	copy_texture_to_memory(cmd, tex_a, dst_a)
+	gpu.copy_texture_to_memory(cmd, tex_a, dst_a)
 	testing.expect(t, cmd.pending_barrier.sType == nil, "copy_texture_to_memory must flush pending barriers")
 
 	// 2. Synchronize prior reads/writes of alias A, then reinitialize aliased memory as tex_b.
-	barrier(cmd, {.Transfer}, {.Transfer_Read, .Transfer_Write}, {.All_Commands}, {.Transfer_Write})
-	initialize_texture(cmd, tex_b)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Read, .Transfer_Write}, {.All_Commands}, {.Transfer_Write})
+	gpu.initialize_texture(cmd, tex_b)
 	testing.expect(t, cmd.pending_barrier.sType == nil, "initialize_texture must flush pending barriers before metadata init")
-	copy_memory_to_texture(cmd, src_b, tex_b)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
-	copy_texture_to_memory(cmd, tex_b, dst_b)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
+	gpu.copy_memory_to_texture(cmd, src_b, tex_b)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_texture_to_memory(cmd, tex_b, dst_b)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 	testing.expect(t, cmd.pending_barrier.sType == nil, "end_commands must flush trailing barriers")
 
-	pt := Timeline_Point{semaphore = timeline, value = 1}
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
-	if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+	pt := gpu.Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+	if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
 
 	for i in 0 ..< 64 {
 		testing.expect_value(t, dst_a.cpu[i], [4]u8{10, 20, 30, 255})
@@ -2142,61 +2191,61 @@ test_barrier_batching_and_texture_aliasing :: proc(t: ^testing.T) {
 
 @(test)
 test_srgb_views_and_render_view_format :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 4 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
-	usage := Texture_Usage{.Sampled, .Color_Attachment, .Transfer_Source}
-	if supports_texture_format(device, .Rgba8_Unorm, usage + {.Storage}) {
+	usage := gpu.Texture_Usage{.Sampled, .Color_Attachment, .Transfer_Source}
+	if gpu.supports_texture_format(device, .Rgba8_Unorm, usage + {.Storage}) {
 		// Combining .Storage + .Color_Attachment with an sRGB render view requires VkImageViewUsageCreateInfo.
 		usage += {.Storage}
 	}
 
-	tex, tex_err := create_texture(device, {
+	tex, tex_err := gpu.create_texture(device, {
 		extent     = {4, 4, 1},
 		format     = .Rgba8_Unorm,
 		srgb_views = true,
 		usage      = usage,
 	}, tex_heap, 0)
 	if !expect_ok(t, tex_err, "create_texture (srgb_views)") do return
-	defer destroy_texture(tex)
+	defer gpu.destroy_texture(tex)
 
-	srgb_view, sv_err := create_render_view(tex, {format = .Rgba8_Srgb})
+	srgb_view, sv_err := gpu.create_render_view(tex, {format = .Rgba8_Srgb})
 	if !expect_ok(t, sv_err, "create_render_view (.Rgba8_Srgb)") do return
-	defer destroy_render_view(srgb_view)
+	defer gpu.destroy_render_view(srgb_view)
 
-	unorm_view, uv_err := create_render_view(tex)
+	unorm_view, uv_err := gpu.create_render_view(tex)
 	if !expect_ok(t, uv_err, "create_render_view (default .Rgba8_Unorm)") do return
-	defer destroy_render_view(unorm_view)
+	defer gpu.destroy_render_view(unorm_view)
 
-	readback, rh_err := create_gpu_heap(device, 4096, .Readback)
+	readback, rh_err := gpu.create_gpu_heap(device, 4096, .Readback)
 	if !expect_ok(t, rh_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback)
+	defer gpu.destroy_gpu_heap(readback)
 
-	rb_bump := Bump_Allocator{range = readback.range}
-	srgb_px, sp_err := bump_allocate(&rb_bump, [4]u8, 16)
+	rb_bump := gpu.Bump_Allocator{range = readback.range}
+	srgb_px, sp_err := gpu.bump_allocate(&rb_bump, [4]u8, 16)
 	if !expect_ok(t, sp_err, "bump_allocate (srgb_px)") do return
-	unorm_px, up_err := bump_allocate(&rb_bump, [4]u8, 16)
+	unorm_px, up_err := gpu.bump_allocate(&rb_bump, [4]u8, 16)
 	if !expect_ok(t, up_err, "bump_allocate (unorm_px)") do return
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
 
-	initialize_texture(cmd, tex)
+	gpu.initialize_texture(cmd, tex)
 
 	// Pass 1: clear linear {0.5, 0.25, 0.0, 1.0} through sRGB view -> GPU encodes sRGB (~188, ~137, 0, 255).
-	begin_render_pass(cmd, {
+	gpu.begin_render_pass(cmd, {
 		colors = {{
 			render_view = srgb_view,
 			load        = .Clear,
@@ -2204,13 +2253,13 @@ test_srgb_views_and_render_view_format :: proc(t: ^testing.T) {
 			clear       = {0.5, 0.25, 0.0, 1.0},
 		}},
 	})
-	end_render_pass(cmd)
-	barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
-	copy_texture_to_memory(cmd, tex, srgb_px)
+	gpu.end_render_pass(cmd)
+	gpu.barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_texture_to_memory(cmd, tex, srgb_px)
 
 	// Pass 2: clear linear {0.5, 0.25, 0.0, 1.0} through UNORM view -> raw bytes (~128, ~64, 0, 255).
-	barrier(cmd, {.Transfer}, {.Transfer_Read}, {.Color_Output}, {.Color_Write})
-	begin_render_pass(cmd, {
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Read}, {.Color_Output}, {.Color_Write})
+	gpu.begin_render_pass(cmd, {
 		colors = {{
 			render_view = unorm_view,
 			load        = .Clear,
@@ -2218,15 +2267,15 @@ test_srgb_views_and_render_view_format :: proc(t: ^testing.T) {
 			clear       = {0.5, 0.25, 0.0, 1.0},
 		}},
 	})
-	end_render_pass(cmd)
-	barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
-	copy_texture_to_memory(cmd, tex, unorm_px)
-	barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
+	gpu.end_render_pass(cmd)
+	gpu.barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+	gpu.copy_texture_to_memory(cmd, tex, unorm_px)
+	gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 
-	pt := Timeline_Point{semaphore = timeline, value = 1}
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
-	if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+	pt := gpu.Timeline_Point{semaphore = timeline, value = 1}
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+	if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
 
 	// Expected sRGB encoding of (0.5, 0.25, 0.0, 1.0) is (~188, ~137, 0, 255).
 	for px in srgb_px.cpu {
@@ -2246,64 +2295,64 @@ test_srgb_views_and_render_view_format :: proc(t: ^testing.T) {
 
 @(test)
 test_delete_queue_lifecycle_and_deferred_free :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	desc := Texture_Desc{
+	desc := gpu.Texture_Desc{
 		extent = {32, 32, 1},
 		format = .Rgba8_Unorm,
 		usage  = {.Sampled, .Color_Attachment, .Transfer_Destination},
 	}
-	sa, sa_err := get_texture_size_align(device, desc)
+	sa, sa_err := gpu.get_texture_size_align(device, desc)
 	if !expect_ok(t, sa_err, "get_texture_size_align") do return
-	elem_size := get_device_caps(device).texture_heap_alignment
+	elem_size := gpu.get_device_caps(device).texture_heap_alignment
 	heap_size := ((sa.size + elem_size - 1) / elem_size) * elem_size
 
-	tex_heap, th_err := create_texture_heap(device, heap_size)
+	tex_heap, th_err := gpu.create_texture_heap(device, heap_size)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
-	tex_alloc, ta_err := texture_allocator_init(device, tex_heap, 1)
+	tex_alloc, ta_err := gpu.texture_allocator_init(device, tex_heap, 1)
 	if !expect_ok(t, ta_err, "texture_allocator_init") do return
-	defer texture_allocator_destroy(&tex_alloc)
+	defer gpu.texture_allocator_destroy(&tex_alloc)
 
-	placed, pl_err := texture_allocate(&tex_alloc, desc)
+	placed, pl_err := gpu.texture_allocate(&tex_alloc, desc)
 	if !expect_ok(t, pl_err, "texture_allocate") do return
-	view, rv_err := create_render_view(placed.texture)
+	view, rv_err := gpu.create_render_view(placed.texture)
 	if !expect_ok(t, rv_err, "create_render_view") do return
 
-	tmp_heap, tmp_err := create_gpu_heap(device, 4096, .Cpu_Visible)
+	tmp_heap, tmp_err := gpu.create_gpu_heap(device, 4096, .Cpu_Visible)
 	if !expect_ok(t, tmp_err, "create_gpu_heap (tmp)") do return
 
-	sub_backing, sb_err := create_gpu_heap(device, 1024, .Cpu_Visible)
+	sub_backing, sb_err := gpu.create_gpu_heap(device, 1024, .Cpu_Visible)
 	if !expect_ok(t, sb_err, "create_gpu_heap (sub)") do return
-	defer destroy_gpu_heap(sub_backing)
-	heap_alloc, ha_err := heap_allocator_init(sub_backing.range, 8)
+	defer gpu.destroy_gpu_heap(sub_backing)
+	heap_alloc, ha_err := gpu.heap_allocator_init(sub_backing.range, 8)
 	if !expect_ok(t, ha_err, "heap_allocator_init") do return
-	defer heap_allocator_destroy(&heap_alloc)
+	defer gpu.heap_allocator_destroy(&heap_alloc)
 
-	h_mem, hm_err := heap_allocate(&heap_alloc, 256)
+	h_mem, hm_err := gpu.heap_allocate(&heap_alloc, 256)
 	if !expect_ok(t, hm_err, "heap_allocate (bytes)") do return
-	h_ptr, hp_err := heap_allocate(&heap_alloc, [4]u32)
+	h_ptr, hp_err := gpu.heap_allocate(&heap_alloc, [4]u32)
 	if !expect_ok(t, hp_err, "heap_allocate (ptr)") do return
-	h_slice, hs_err := heap_allocate(&heap_alloc, u32, 64)
+	h_slice, hs_err := gpu.heap_allocate(&heap_alloc, u32, 64)
 	if !expect_ok(t, hs_err, "heap_allocate (slice)") do return
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 
-	cmd, cmd_err := begin_commands(pool)
+	cmd, cmd_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd_err, "begin_commands") do return
-	initialize_texture(cmd, placed.texture)
+	gpu.initialize_texture(cmd, placed.texture)
 
-	dq, dq_err := delete_queue_init(timeline, 8)
+	dq, dq_err := gpu.delete_queue_init(timeline, 8)
 	if !expect_ok(t, dq_err, "delete_queue_init") do return
-	defer delete_queue_destroy(&dq)
+	defer gpu.delete_queue_destroy(&dq)
 
 	Deferred_Count :: struct {
 		counter:   ^u32,
@@ -2312,76 +2361,76 @@ test_delete_queue_lifecycle_and_deferred_free :: proc(t: ^testing.T) {
 	callback_count: u32 = 0
 
 	// Enqueue render view before texture so destruction order is valid when collected.
-	delete_queue_defer(&dq, 1, view)
-	delete_queue_defer(&dq, 1, &tex_alloc, &placed)
+	gpu.delete_queue_defer(&dq, 1, view)
+	gpu.delete_queue_defer(&dq, 1, &tex_alloc, &placed)
 	testing.expect(t, placed.texture == nil, "defer placed texture must zero caller handle immediately")
-	delete_queue_defer(&dq, 1, &tmp_heap)
+	gpu.delete_queue_defer(&dq, 1, &tmp_heap)
 	testing.expect(t, tmp_heap.owner == nil, "defer gpu heap must zero caller handle immediately")
-	delete_queue_defer(&dq, 1, &heap_alloc, &h_mem)
-	delete_queue_defer(&dq, 1, &heap_alloc, &h_ptr)
-	delete_queue_defer(&dq, 1, &heap_alloc, &h_slice)
-	delete_queue_defer(&dq, max(u64), Deferred_Count{counter = &callback_count, increment = 1}, proc(d: ^Deferred_Count) {
+	gpu.delete_queue_defer(&dq, 1, &heap_alloc, &h_mem)
+	gpu.delete_queue_defer(&dq, 1, &heap_alloc, &h_ptr)
+	gpu.delete_queue_defer(&dq, 1, &heap_alloc, &h_slice)
+	gpu.delete_queue_defer(&dq, max(u64), Deferred_Count{counter = &callback_count, increment = 1}, proc(d: ^Deferred_Count) {
 		d.counter^ += d.increment
 	})
-	testing.expect_value(t, delete_queue_pending_count(&dq), u32(7))
+	testing.expect_value(t, gpu.delete_queue_pending_count(&dq), u32(7))
 
 	// Before GPU submits value 1, tick() must not release anything.
-	if !expect_ok(t, delete_queue_tick(&dq), "delete_queue_tick (before submit)") do return
-	_, exhaust_err := texture_allocate(&tex_alloc, desc)
+	if !expect_ok(t, gpu.delete_queue_tick(&dq), "delete_queue_tick (before submit)") do return
+	_, exhaust_err := gpu.texture_allocate(&tex_alloc, desc)
 	testing.expect(t, exhaust_err != nil, "texture_allocator must still be full before retirement")
 
-	if !expect_ok(t, end_commands(cmd), "end_commands") do return
-	if !expect_ok(t, submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = 1}}, .Main), "submit 1") do return
-	if !expect_ok(t, wait_timeline({semaphore = timeline, value = 1}), "wait_timeline 1") do return
-	if !expect_ok(t, reset_command_pool(pool), "reset_command_pool 1") do return
+	if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = 1}}, .Main), "submit 1") do return
+	if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = 1}), "wait_timeline 1") do return
+	if !expect_ok(t, gpu.reset_command_pool(pool), "reset_command_pool 1") do return
 
 	// Even after GPU completes, resources stay held until tick() runs.
-	_, still_full_err := texture_allocate(&tex_alloc, desc)
+	_, still_full_err := gpu.texture_allocate(&tex_alloc, desc)
 	testing.expect(t, still_full_err != nil, "deferred texture stays allocated until delete_queue_tick")
 
-	if !expect_ok(t, delete_queue_tick(&dq), "delete_queue_tick (after 1)") do return
-	testing.expect_value(t, delete_queue_pending_count(&dq), u32(1))
+	if !expect_ok(t, gpu.delete_queue_tick(&dq), "delete_queue_tick (after 1)") do return
+	testing.expect_value(t, gpu.delete_queue_pending_count(&dq), u32(1))
 	testing.expect_value(t, callback_count, u32(0))
 
 	// All 6 value-1 items were freed: both Texture_Allocator and Heap_Allocator have full space again.
-	reallocated, ra_err := texture_allocate(&tex_alloc, desc)
+	reallocated, ra_err := gpu.texture_allocate(&tex_alloc, desc)
 	if !expect_ok(t, ra_err, "texture_allocate (after tick)") do return
-	full_mem, fm_err := heap_allocate(&heap_alloc, 1024)
+	full_mem, fm_err := gpu.heap_allocate(&heap_alloc, 1024)
 	if !expect_ok(t, fm_err, "heap_allocate (full after tick)") do return
-	heap_free(&heap_alloc, &full_mem)
+	gpu.heap_free(&heap_alloc, &full_mem)
 
-	cmd2, cmd2_err := begin_commands(pool)
+	cmd2, cmd2_err := gpu.begin_commands(pool)
 	if !expect_ok(t, cmd2_err, "begin_commands 2") do return
-	initialize_texture(cmd2, reallocated.texture)
-	if !expect_ok(t, end_commands(cmd2), "end_commands 2") do return
-	if !expect_ok(t, submit(device, {commands = {cmd2}, completion = {semaphore = timeline, value = 2}}, .Main), "submit 2") do return
-	if !expect_ok(t, wait_idle(device), "wait_idle") do return
-	if !expect_ok(t, reset_command_pool(pool), "reset_command_pool 2") do return
+	gpu.initialize_texture(cmd2, reallocated.texture)
+	if !expect_ok(t, gpu.end_commands(cmd2), "end_commands 2") do return
+	if !expect_ok(t, gpu.submit(device, {commands = {cmd2}, completion = {semaphore = timeline, value = 2}}, .Main), "submit 2") do return
+	if !expect_ok(t, gpu.wait_idle(device), "wait_idle") do return
+	if !expect_ok(t, gpu.reset_command_pool(pool), "reset_command_pool 2") do return
 
 	// drain() runs the max(u64) callback immediately after wait_idle.
-	delete_queue_drain(&dq)
-	testing.expect_value(t, delete_queue_pending_count(&dq), u32(0))
+	gpu.delete_queue_drain(&dq)
+	testing.expect_value(t, gpu.delete_queue_pending_count(&dq), u32(0))
 	testing.expect_value(t, callback_count, u32(1))
 
 	// Reuse queue after drain with typed + raw callbacks at already-completed value 2.
-	delete_queue_defer(&dq, 2, Deferred_Count{counter = &callback_count, increment = 1}, proc(d: ^Deferred_Count) {
+	gpu.delete_queue_defer(&dq, 2, Deferred_Count{counter = &callback_count, increment = 1}, proc(d: ^Deferred_Count) {
 		d.counter^ += d.increment
 	})
-	delete_queue_defer(&dq, 2, rawptr(&callback_count), proc(raw: rawptr) {
+	gpu.delete_queue_defer(&dq, 2, rawptr(&callback_count), proc(raw: rawptr) {
 		(^u32)(raw)^ += 1
 	})
-	if !expect_ok(t, delete_queue_tick(&dq), "delete_queue_tick (after reuse)") do return
+	if !expect_ok(t, gpu.delete_queue_tick(&dq), "delete_queue_tick (after reuse)") do return
 	testing.expect_value(t, callback_count, u32(3))
-	testing.expect_value(t, delete_queue_pending_count(&dq), u32(0))
+	testing.expect_value(t, gpu.delete_queue_pending_count(&dq), u32(0))
 
-	texture_free(&tex_alloc, &reallocated)
+	gpu.texture_free(&tex_alloc, &reallocated)
 }
 
 @(test)
 test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
 	BUFFER_BYTES   :: 20 * 1024
 	READBACK_BYTES :: 128 * 1024
@@ -2396,25 +2445,25 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 		offset:  u64,
 	}
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
-	completion := Timeline_Point{semaphore = timeline}
+	defer gpu.destroy_timeline_semaphore(timeline)
+	completion := gpu.Timeline_Point{semaphore = timeline}
 
-	gpu_buf, gb_err := create_gpu_heap(device, BUFFER_BYTES, .Gpu_Only)
+	gpu_buf, gb_err := gpu.create_gpu_heap(device, BUFFER_BYTES, .Gpu_Only)
 	if !expect_ok(t, gb_err, "create_gpu_heap (gpu_only)") do return
-	defer destroy_gpu_heap(gpu_buf)
+	defer gpu.destroy_gpu_heap(gpu_buf)
 
-	readback, rb_err := create_gpu_heap(device, READBACK_BYTES, .Readback)
+	readback, rb_err := gpu.create_gpu_heap(device, READBACK_BYTES, .Readback)
 	if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback)
+	defer gpu.destroy_gpu_heap(readback)
 
-	caps := get_device_caps(device)
-	bc_format: Format = .Bc6h_Ufloat if caps.texture_compression_bc else .Rgba8_Unorm
-	descriptions := [TEX_COUNT]Texture_Desc{
+	caps := gpu.get_device_caps(device)
+	bc_format: gpu.Format = .Bc6h_Ufloat if caps.texture_compression_bc else .Rgba8_Unorm
+	descriptions := [TEX_COUNT]gpu.Texture_Desc{
 		{type = .Three_D,     extent = {37, 23, 11}, format = .R8_Unorm,   usage = {.Transfer_Source, .Transfer_Destination}},
 		{type = .Two_D_Array, extent = {519, 7, 1},  layer_count = 5, format = .R8_Unorm, usage = {.Transfer_Source, .Transfer_Destination}},
 		{type = .Two_D,       extent = {137, 9, 1},  mip_levels = 8, format = bc_format, usage = {.Transfer_Source, .Transfer_Destination}},
@@ -2426,42 +2475,42 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 	heap_bytes: u64 = 0
 	offsets: [TEX_COUNT]u64
 	for i in 0 ..< TEX_COUNT {
-		if !supports_texture_format(device, descriptions[i].format, descriptions[i].usage) {
+		if !gpu.supports_texture_format(device, descriptions[i].format, descriptions[i].usage) {
 			return
 		}
-		sa, sa_err := get_texture_size_align(device, descriptions[i])
+		sa, sa_err := gpu.get_texture_size_align(device, descriptions[i])
 		if !expect_ok(t, sa_err, "get_texture_size_align") do return
 		offsets[i] = test_align_up(heap_bytes, max(sa.align, 1))
 		heap_bytes = offsets[i] + sa.size
 	}
 
-	tex_heap, th_err := create_texture_heap(device, heap_bytes)
+	tex_heap, th_err := gpu.create_texture_heap(device, heap_bytes)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
-	textures: [TEX_COUNT]^Texture
-	defer for tex in textures do destroy_texture(tex)
+	textures: [TEX_COUNT]^gpu.Texture
+	defer for tex in textures do gpu.destroy_texture(tex)
 
-	init_cmd, ic_err := begin_commands(pool)
+	init_cmd, ic_err := gpu.begin_commands(pool)
 	if !expect_ok(t, ic_err, "begin_commands (init)") do return
 	for i in 0 ..< TEX_COUNT {
-		tex, tex_err := create_texture(device, descriptions[i], tex_heap, offsets[i])
+		tex, tex_err := gpu.create_texture(device, descriptions[i], tex_heap, offsets[i])
 		if !expect_ok(t, tex_err, "create_texture") do return
 		textures[i] = tex
-		initialize_texture(init_cmd, tex)
+		gpu.initialize_texture(init_cmd, tex)
 	}
-	if !expect_ok(t, end_commands(init_cmd), "end_commands (init)") do return
+	if !expect_ok(t, gpu.end_commands(init_cmd), "end_commands (init)") do return
 	completion.value += 1
-	if !expect_ok(t, submit(device, {commands = {init_cmd}, completion = completion}, .Main), "submit (init)") do return
-	if !expect_ok(t, wait_timeline(completion), "wait_timeline (init)") do return
-	if !expect_ok(t, reset_command_pool(pool), "reset_command_pool (init)") do return
+	if !expect_ok(t, gpu.submit(device, {commands = {init_cmd}, completion = completion}, .Main), "submit (init)") do return
+	if !expect_ok(t, gpu.wait_timeline(completion), "wait_timeline (init)") do return
+	if !expect_ok(t, gpu.reset_command_pool(pool), "reset_command_pool (init)") do return
 
-	color_view, cv_err := create_render_view(textures[4])
+	color_view, cv_err := gpu.create_render_view(textures[4])
 	if !expect_ok(t, cv_err, "create_render_view (color)") do return
-	defer destroy_render_view(color_view)
-	depth_view, dv_err := create_render_view(textures[5])
+	defer gpu.destroy_render_view(color_view)
+	depth_view, dv_err := gpu.create_render_view(textures[5])
 	if !expect_ok(t, dv_err, "create_render_view (depth)") do return
-	defer destroy_render_view(depth_view)
+	defer gpu.destroy_render_view(depth_view)
 
 	expected := make([]u8, READBACK_BYTES)
 	defer delete(expected)
@@ -2472,7 +2521,7 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 	output: u64 = BUFFER_BYTES + GUARD_BYTES * 2
 	for i: u32 = 0; i < TEX_COUNT; i += 1 {
 		d := descriptions[i]
-		info := get_texture_format_info(d.format)
+		info := gpu.get_texture_format_info(d.format)
 		faces: u32 = 6 if d.type == .Cube else 1
 		mips: u32 = max(d.mip_levels, 1)
 		for face: u32 = 0; face < faces; face += 1 {
@@ -2504,30 +2553,30 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 
 	verify_readback :: proc(
 		t: ^testing.T,
-		device: ^Device,
-		pool: ^Command_Pool,
-		completion: ^Timeline_Point,
-		ring: ^Upload_Queue,
-		gpu_buf: Gpu_Heap,
-		readback: Gpu_Heap,
-		textures: []^Texture,
+		device: ^gpu.Device,
+		pool: ^gpu.Command_Pool,
+		completion: ^gpu.Timeline_Point,
+		ring: ^gpu.Upload_Queue,
+		gpu_buf: gpu.Gpu_Heap,
+		readback: gpu.Gpu_Heap,
+		textures: []^gpu.Texture,
 		cases: []Texture_Case,
 		expected: []u8,
 		label: string,
 	) -> bool {
-		uploaded, fl_err := upload_queue_flush(ring)
+		uploaded, fl_err := gpu.upload_queue_flush(ring)
 		if !expect_ok(t, fl_err, "upload_queue_flush") do return false
-		if !expect_ok(t, upload_queue_wait(ring), "upload_queue_wait") do return false
+		if !expect_ok(t, gpu.upload_queue_wait(ring), "upload_queue_wait") do return false
 
 		mem.set(readback.range.cpu, 0xa5, READBACK_BYTES)
-		cmd, cmd_err := begin_commands(pool)
+		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands (readback)") do return false
-		copy_memory_raw(cmd, gpu_buf.range.gpu, {
+		gpu.copy_memory_raw(cmd, gpu_buf.range.gpu, {
 			ptr  = rawptr(uintptr(readback.range.gpu.ptr) + GUARD_BYTES),
 			size = BUFFER_BYTES,
 		}, BUFFER_BYTES)
 		for item in cases {
-			copy_texture_to_memory(cmd, textures[item.texture], {
+			gpu.copy_texture_to_memory(cmd, textures[item.texture], {
 				ptr  = rawptr(uintptr(readback.range.gpu.ptr) + uintptr(item.offset)),
 				size = u64(item.bytes),
 			}, {
@@ -2536,15 +2585,15 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 				slice_count = 1 if item.texture == 3 else 0,
 			})
 		}
-		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-		if !expect_ok(t, end_commands(cmd), "end_commands (readback)") do return false
+		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, gpu.end_commands(cmd), "end_commands (readback)") do return false
 
 		completion.value += 1
-		waits := [1]Timeline_Point{uploaded}
+		waits := [1]gpu.Timeline_Point{uploaded}
 		wait_slice := waits[:] if uploaded.semaphore != nil else nil
-		if !expect_ok(t, submit(device, {commands = {cmd}, waits = wait_slice, completion = completion^}, .Main), "submit (readback)") do return false
-		if !expect_ok(t, wait_timeline(completion^), "wait_timeline (readback)") do return false
-		if !expect_ok(t, reset_command_pool(pool), "reset_command_pool (readback)") do return false
+		if !expect_ok(t, gpu.submit(device, {commands = {cmd}, waits = wait_slice, completion = completion^}, .Main), "submit (readback)") do return false
+		if !expect_ok(t, gpu.wait_timeline(completion^), "wait_timeline (readback)") do return false
+		if !expect_ok(t, gpu.reset_command_pool(pool), "reset_command_pool (readback)") do return false
 
 		rb_bytes := ([^]u8)(readback.range.cpu)[:READBACK_BYTES]
 		match := mem.compare(expected, rb_bytes) == 0
@@ -2553,54 +2602,54 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 	}
 
 	// 1. Small 256-byte ring: oversized buffer, repeated small flushes, oversized multi-format/multi-mip textures & sub-regions.
-	ring, rq_err := upload_queue_init(device, 256)
+	ring, rq_err := gpu.upload_queue_init(device, 256)
 	if !expect_ok(t, rq_err, "upload_queue_init (256)") do return
-	defer upload_queue_destroy(&ring)
+	defer gpu.upload_queue_destroy(&ring)
 
-	if !expect_ok(t, upload_queue_buffer(&ring, gpu_buf.range.gpu, expected[GUARD_BYTES : GUARD_BYTES + BUFFER_BYTES]), "upload_queue_buffer (20 KiB)") do return
-	if _, err = upload_queue_flush(&ring); !expect_ok(t, err, "flush 1") do return
+	if !expect_ok(t, gpu.upload_queue_buffer(&ring, gpu_buf.range.gpu, expected[GUARD_BYTES : GUARD_BYTES + BUFFER_BYTES]), "upload_queue_buffer (20 KiB)") do return
+	if _, err = gpu.upload_queue_flush(&ring); !expect_ok(t, err, "flush 1") do return
 
 	scratch: [4096]u8
 	for iter: u32 = 0; iter < 64; iter += 1 {
 		for idx: u32 = 0; idx < 128; idx += 1 do scratch[idx] = u8(iter * 31 + idx * 7)
 		dst_off := u64(4096 + iter * 128)
 		copy(expected[GUARD_BYTES + dst_off : GUARD_BYTES + dst_off + 128], scratch[:128])
-		if !expect_ok(t, upload_queue_buffer(&ring, {
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {
 			ptr  = rawptr(uintptr(gpu_buf.range.gpu.ptr) + uintptr(dst_off)),
 			size = 128,
 		}, scratch[:128]), "upload_queue_buffer (128B)") { return }
 	}
 	for idx: u32 = 0; idx < len(scratch); idx += 1 do scratch[idx] = u8(idx * 43 + (idx >> 8) * 17)
 	copy(expected[GUARD_BYTES + 512 : GUARD_BYTES + 512 + 256], scratch[:256])
-	if !expect_ok(t, upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 512), size = 256}, scratch[:256]), "upload 256") do return
+	if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 512), size = 256}, scratch[:256]), "upload 256") do return
 	copy(expected[GUARD_BYTES + 12288 : GUARD_BYTES + 12288 + len(scratch)], scratch[:])
-	if !expect_ok(t, upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 12288), size = len(scratch)}, scratch[:]), "upload 4096") do return
-	if _, err = upload_queue_flush(&ring); !expect_ok(t, err, "flush 2") do return
+	if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 12288), size = len(scratch)}, scratch[:]), "upload 4096") do return
+	if _, err = gpu.upload_queue_flush(&ring); !expect_ok(t, err, "flush 2") do return
 
 	for iter: u32 = 0; iter < 64; iter += 1 {
 		val := u32(0x91a60f23) * (iter + 1)
 		off := u64(256 + iter * size_of(u32))
 		mem.copy(&expected[GUARD_BYTES + off], &val, size_of(u32))
-		if !expect_ok(t, upload_queue_buffer(&ring, {
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {
 			ptr  = rawptr(uintptr(gpu_buf.range.gpu.ptr) + uintptr(off)),
 			size = size_of(u32),
 		}, mem.ptr_to_bytes(&val)), "upload 4B") { return }
-		if _, err = upload_queue_flush(&ring); !expect_ok(t, err, "flush 4B") do return
-		testing.expect(t, upload_queue_stats(&ring).pending_batches <= 2, "pending_batches must respect max_pending_batches")
+		if _, err = gpu.upload_queue_flush(&ring); !expect_ok(t, err, "flush 4B") do return
+		testing.expect(t, gpu.upload_queue_stats(&ring).pending_batches <= 2, "pending_batches must respect max_pending_batches")
 	}
 
 	for item in cases[:case_count] {
-		if !expect_ok(t, upload_queue_texture(&ring, textures[item.texture], expected[item.offset : item.offset + u64(item.bytes)], {
+		if !expect_ok(t, gpu.upload_queue_texture(&ring, textures[item.texture], expected[item.offset : item.offset + u64(item.bytes)], {
 			mip_level   = item.mip,
 			base_slice  = item.face,
 			slice_count = 1 if item.texture == 3 else 0,
 		}), "upload_queue_texture (tiled)") { return }
 	}
-	if _, err = upload_queue_flush(&ring); !expect_ok(t, err, "flush textures") do return
+	if _, err = gpu.upload_queue_flush(&ring); !expect_ok(t, err, "flush textures") do return
 
 	// Sub-region 3D and 2D-array tiled uploads.
 	for i: u32 = 0; i < 252; i += 1 do scratch[i] = u8(173 + i * 13)
-	if !expect_ok(t, upload_queue_texture(&ring, textures[0], scratch[:252], {
+	if !expect_ok(t, gpu.upload_queue_texture(&ring, textures[0], scratch[:252], {
 		offset = {3, 5, 2},
 		extent = {7, 9, 4},
 	}), "upload_queue_texture (3D sub-region)") { return }
@@ -2611,7 +2660,7 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 			copy(expected[dst_off : dst_off + 7], scratch[src_off : src_off + 7])
 		}
 	}
-	if !expect_ok(t, upload_queue_texture(&ring, textures[1], scratch[:24], {
+	if !expect_ok(t, gpu.upload_queue_texture(&ring, textures[1], scratch[:24], {
 		base_slice  = 2,
 		slice_count = 2,
 		offset      = {5, 1, 0},
@@ -2626,7 +2675,7 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 	}
 
 	if !verify_readback(t, device, pool, &completion, &ring, gpu_buf, readback, textures[:], cases[:case_count], expected, "small_ring") do return
-	stats := upload_queue_stats(&ring)
+	stats := gpu.upload_queue_stats(&ring)
 	testing.expect_value(t, stats.capacity, u64(256))
 	testing.expect(t, stats.peak_bytes <= 256, "peak_bytes must stay bounded by capacity")
 	testing.expect_value(t, stats.bytes_in_use, u64(0))
@@ -2648,7 +2697,7 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	if !expect_ok(t, upload_queue_texture(&ring, textures[4], pitched[:], {row_pitch_bytes = 32, slice_pitch_bytes = 160}), "upload_queue_texture (pitched)") do return
+	if !expect_ok(t, gpu.upload_queue_texture(&ring, textures[4], pitched[:], {row_pitch_bytes = 32, slice_pitch_bytes = 160}), "upload_queue_texture (pitched)") do return
 	if !verify_readback(t, device, pool, &completion, &ring, gpu_buf, readback, textures[:], cases[:case_count], expected, "pitched") do return
 
 	// 3. Attachment consumer ordering: upload color & depth, flush, touch via render pass (.Load/.Store), readback.
@@ -2662,28 +2711,28 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 				mem.copy(&expected[item.offset + u64(px * size_of(f32))], &d, size_of(f32))
 			}
 		}
-		if !expect_ok(t, upload_queue_texture(&ring, textures[item.texture], expected[item.offset : item.offset + u64(item.bytes)]), "upload attachment") do return
+		if !expect_ok(t, gpu.upload_queue_texture(&ring, textures[item.texture], expected[item.offset : item.offset + u64(item.bytes)]), "upload attachment") do return
 	}
-	if _, err = upload_queue_flush(&ring); !expect_ok(t, err, "flush attachments") do return
-	rp_cmd, rpc_err := begin_commands(pool)
+	if _, err = gpu.upload_queue_flush(&ring); !expect_ok(t, err, "flush attachments") do return
+	rp_cmd, rpc_err := gpu.begin_commands(pool)
 	if !expect_ok(t, rpc_err, "begin_commands (rp)") do return
-	begin_render_pass(rp_cmd, {
+	gpu.begin_render_pass(rp_cmd, {
 		colors = {{render_view = color_view, load = .Load, store = .Store}},
 		depth  = {render_view = depth_view, load = .Load, store = .Store},
 	})
-	end_render_pass(rp_cmd)
-	barrier(rp_cmd, {.Color_Output, .Depth_Stencil_Tests}, {.Color_Write, .Depth_Stencil_Write}, {.Transfer}, {.Transfer_Read})
-	if !expect_ok(t, end_commands(rp_cmd), "end_commands (rp)") do return
+	gpu.end_render_pass(rp_cmd)
+	gpu.barrier(rp_cmd, {.Color_Output, .Depth_Stencil_Tests}, {.Color_Write, .Depth_Stencil_Write}, {.Transfer}, {.Transfer_Read})
+	if !expect_ok(t, gpu.end_commands(rp_cmd), "end_commands (rp)") do return
 	completion.value += 1
-	if !expect_ok(t, submit(device, {commands = {rp_cmd}, completion = completion}, .Main), "submit (rp)") do return
-	if !expect_ok(t, wait_timeline(completion), "wait_timeline (rp)") do return
-	if !expect_ok(t, reset_command_pool(pool), "reset_command_pool (rp)") do return
+	if !expect_ok(t, gpu.submit(device, {commands = {rp_cmd}, completion = completion}, .Main), "submit (rp)") do return
+	if !expect_ok(t, gpu.wait_timeline(completion), "wait_timeline (rp)") do return
+	if !expect_ok(t, gpu.reset_command_pool(pool), "reset_command_pool (rp)") do return
 	if !verify_readback(t, device, pool, &completion, &ring, gpu_buf, readback, textures[:], cases[:case_count], expected, "attachments") do return
 
 	// 4. Non-power-of-two capacity (272 bytes) with max_pending_batches = 1, 2, 3.
-	upload_queue_destroy(&ring)
+	gpu.upload_queue_destroy(&ring)
 	for max_batches in ([3]u32{1, 2, 3}) {
-		ring, rq_err = upload_queue_init(device, 272, .Main, max_batches)
+		ring, rq_err = gpu.upload_queue_init(device, 272, .Main, max_batches)
 		if !expect_ok(t, rq_err, "upload_queue_init (272)") do return
 		np2_buf: [272]u8
 		buf_off: u64 = 1024
@@ -2692,7 +2741,7 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 			for sz in sizes {
 				for i: u32 = 0; i < sz; i += 1 do np2_buf[i] = u8(iter * 71 + sz * 3 + i * 19)
 				copy(expected[GUARD_BYTES + buf_off : GUARD_BYTES + buf_off + u64(sz)], np2_buf[:sz])
-				if !expect_ok(t, upload_queue_buffer(&ring, {
+				if !expect_ok(t, gpu.upload_queue_buffer(&ring, {
 					ptr  = rawptr(uintptr(gpu_buf.range.gpu.ptr) + uintptr(buf_off)),
 					size = u64(sz),
 				}, np2_buf[:sz]), "upload np2") { return }
@@ -2700,121 +2749,121 @@ test_upload_queue_buffers_textures_and_tiling :: proc(t: ^testing.T) {
 			}
 		}
 		if !verify_readback(t, device, pool, &completion, &ring, gpu_buf, readback, textures[:], cases[:case_count], expected, "non_pow2") do return
-		np2_stats := upload_queue_stats(&ring)
+		np2_stats := gpu.upload_queue_stats(&ring)
 		testing.expect_value(t, np2_stats.capacity, u64(272))
 		testing.expect_value(t, np2_stats.peak_bytes, u64(272))
 		testing.expect_value(t, np2_stats.bytes_in_use, u64(0))
-		upload_queue_destroy(&ring)
+		gpu.upload_queue_destroy(&ring)
 	}
 }
 
 @(test)
 test_upload_queue_reclaim_operation_limit_timestamps_and_handoff :: proc(t: ^testing.T) {
-	device, err := create_device({timestamp_query_count = 16})
+	device, err := gpu.create_device({timestamp_query_count = 16})
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
 	BUF_BYTES :: 32 * 1024
-	gpu_buf, gb_err := create_gpu_heap(device, BUF_BYTES, .Gpu_Only)
+	gpu_buf, gb_err := gpu.create_gpu_heap(device, BUF_BYTES, .Gpu_Only)
 	if !expect_ok(t, gb_err, "create_gpu_heap (gpu_only)") do return
-	defer destroy_gpu_heap(gpu_buf)
+	defer gpu.destroy_gpu_heap(gpu_buf)
 
-	readback, rb_err := create_gpu_heap(device, BUF_BYTES, .Readback)
+	readback, rb_err := gpu.create_gpu_heap(device, BUF_BYTES, .Readback)
 	if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback)
+	defer gpu.destroy_gpu_heap(readback)
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 	tl_val: u64 = 0
 
 	// 1. Reclaim completed batch before flushing pending copies.
 	{
-		ring, rq_err := upload_queue_init(device, 256)
+		ring, rq_err := gpu.upload_queue_init(device, 256)
 		if !expect_ok(t, rq_err, "upload_queue_init (reclaim)") do return
-		defer upload_queue_destroy(&ring)
+		defer gpu.upload_queue_destroy(&ring)
 
 		data: [320]u8
 		for i in 0 ..< len(data) do data[i] = u8(i * 53 + 17)
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = 128}, data[:128]), "upload 128") do return
-		if _, err = upload_queue_flush(&ring); !expect_ok(t, err, "flush 128") do return
-		if !expect_ok(t, wait_idle(device), "wait_idle") do return
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = 128}, data[:128]), "upload 128") do return
+		if _, err = gpu.upload_queue_flush(&ring); !expect_ok(t, err, "flush 128") do return
+		if !expect_ok(t, gpu.wait_idle(device), "wait_idle") do return
 
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 128), size = 64}, data[128:192]), "upload 64") do return
-		s1 := upload_queue_stats(&ring)
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 128), size = 64}, data[128:192]), "upload 64") do return
+		s1 := gpu.upload_queue_stats(&ring)
 		testing.expect_value(t, s1.bytes_in_use, u64(192))
 		testing.expect_value(t, s1.pending_batches, u32(1))
 
 		subs_before := s1.submissions
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 192), size = 128}, data[192:320]), "upload 128 (reclaim)") do return
-		s2 := upload_queue_stats(&ring)
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 192), size = 128}, data[192:320]), "upload 128 (reclaim)") do return
+		s2 := gpu.upload_queue_stats(&ring)
 		testing.expect_value(t, s2.submissions, subs_before)
 		testing.expect_value(t, s2.pending_operations, u32(2))
-		if !expect_ok(t, upload_queue_wait(&ring), "wait (reclaim)") do return
+		if !expect_ok(t, gpu.upload_queue_wait(&ring), "wait (reclaim)") do return
 	}
 
 	// 2. Operation limit flushes automatically at UPLOAD_QUEUE_OPERATION_LIMIT.
 	{
-		ring, rq_err := upload_queue_init(device, 128 * 1024)
+		ring, rq_err := gpu.upload_queue_init(device, 128 * 1024)
 		if !expect_ok(t, rq_err, "upload_queue_init (op_limit)") do return
-		defer upload_queue_destroy(&ring)
+		defer gpu.upload_queue_destroy(&ring)
 
-		subs_before := upload_queue_stats(&ring).submissions
-		for i: u32 = 0; i < UPLOAD_QUEUE_OPERATION_LIMIT + 1; i += 1 {
+		subs_before := gpu.upload_queue_stats(&ring).submissions
+		for i: u32 = 0; i < gpu.UPLOAD_QUEUE_OPERATION_LIMIT + 1; i += 1 {
 			val := u32(0xde817f03) * (i + 1)
-			if !expect_ok(t, upload_queue_buffer(&ring, {
+			if !expect_ok(t, gpu.upload_queue_buffer(&ring, {
 				ptr  = rawptr(uintptr(gpu_buf.range.gpu.ptr) + uintptr(u64(i) * size_of(u32))),
 				size = size_of(u32),
 			}, mem.ptr_to_bytes(&val)), "upload op_limit") { return }
 		}
-		s := upload_queue_stats(&ring)
+		s := gpu.upload_queue_stats(&ring)
 		testing.expect_value(t, s.submissions, subs_before + 1)
 		testing.expect_value(t, s.pending_operations, u32(1))
-		if !expect_ok(t, upload_queue_wait(&ring), "wait (op_limit)") do return
+		if !expect_ok(t, gpu.upload_queue_wait(&ring), "wait (op_limit)") do return
 
-		cmd, cmd_err := begin_commands(pool)
+		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands (op_limit rb)") do return
-		copy_bytes := u64(UPLOAD_QUEUE_OPERATION_LIMIT + 1) * size_of(u32)
-		copy_memory_raw(cmd, gpu_buf.range.gpu, readback.range.gpu, copy_bytes)
-		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-		if !expect_ok(t, end_commands(cmd), "end_commands (op_limit rb)") do return
+		copy_bytes := u64(gpu.UPLOAD_QUEUE_OPERATION_LIMIT + 1) * size_of(u32)
+		gpu.copy_memory_raw(cmd, gpu_buf.range.gpu, readback.range.gpu, copy_bytes)
+		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, gpu.end_commands(cmd), "end_commands (op_limit rb)") do return
 		tl_val += 1
-		if !expect_ok(t, submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (op_limit rb)") do return
-		if !expect_ok(t, wait_timeline({semaphore = timeline, value = tl_val}), "wait (op_limit rb)") do return
-		if !expect_ok(t, reset_command_pool(pool), "reset (op_limit rb)") do return
+		if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (op_limit rb)") do return
+		if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = tl_val}), "wait (op_limit rb)") do return
+		if !expect_ok(t, gpu.reset_command_pool(pool), "reset (op_limit rb)") do return
 
-		rb_u32 := ([^]u32)(readback.range.cpu)[:UPLOAD_QUEUE_OPERATION_LIMIT + 1]
-		for i: u32 = 0; i < UPLOAD_QUEUE_OPERATION_LIMIT + 1; i += 1 {
+		rb_u32 := ([^]u32)(readback.range.cpu)[:gpu.UPLOAD_QUEUE_OPERATION_LIMIT + 1]
+		for i: u32 = 0; i < gpu.UPLOAD_QUEUE_OPERATION_LIMIT + 1; i += 1 {
 			testing.expect_value(t, rb_u32[i], u32(0xde817f03) * (i + 1))
 		}
 	}
 
 	// 3. Timestamp-only batches + timestamp retrieval on destroy.
 	if pool.timestamps {
-		ring, rq_err := upload_queue_init(device, 256)
+		ring, rq_err := gpu.upload_queue_init(device, 256)
 		if !expect_ok(t, rq_err, "upload_queue_init (timestamps)") do return
 
 		SENTINEL :: u64(0xa5a5a5a5a5a5a5a5)
 		timestamps: [8]u64
 		for &ts in timestamps do ts = SENTINEL
 
-		last_pt: Timeline_Point
+		last_pt: gpu.Timeline_Point
 		for b in 0 ..< 4 {
-			if !expect_ok(t, upload_queue_write_timestamp(&ring, &timestamps[b * 2]), "write_timestamp 0") do return
-			if !expect_ok(t, upload_queue_write_timestamp(&ring, &timestamps[b * 2 + 1]), "write_timestamp 1") do return
-			pt, fl_err := upload_queue_flush(&ring)
+			if !expect_ok(t, gpu.upload_queue_write_timestamp(&ring, &timestamps[b * 2]), "write_timestamp 0") do return
+			if !expect_ok(t, gpu.upload_queue_write_timestamp(&ring, &timestamps[b * 2 + 1]), "write_timestamp 1") do return
+			pt, fl_err := gpu.upload_queue_flush(&ring)
 			if !expect_ok(t, fl_err, "flush (timestamps)") do return
 			last_pt = pt
 		}
-		if !expect_ok(t, wait_timeline(last_pt), "wait_timeline (timestamps)") do return
+		if !expect_ok(t, gpu.wait_timeline(last_pt), "wait_timeline (timestamps)") do return
 		testing.expect_value(t, timestamps[6], SENTINEL)
-		waits_before := upload_queue_stats(&ring).waits
-		if !expect_ok(t, upload_queue_reclaim(&ring), "reclaim (timestamps)") do return
-		testing.expect_value(t, upload_queue_stats(&ring).waits, waits_before)
-		ts_stats := upload_queue_stats(&ring)
+		waits_before := gpu.upload_queue_stats(&ring).waits
+		if !expect_ok(t, gpu.upload_queue_reclaim(&ring), "reclaim (timestamps)") do return
+		testing.expect_value(t, gpu.upload_queue_stats(&ring).waits, waits_before)
+		ts_stats := gpu.upload_queue_stats(&ring)
 		testing.expect_value(t, ts_stats.submissions, u64(4))
 		testing.expect_value(t, ts_stats.bytes_in_use, u64(0))
 		testing.expect_value(t, ts_stats.pending_batches, u32(0))
@@ -2827,129 +2876,129 @@ test_upload_queue_reclaim_operation_limit_timestamps_and_handoff :: proc(t: ^tes
 		destroy_ts := [2]u64{SENTINEL, SENTINEL}
 		payload: [64]u8
 		for i in 0 ..< len(payload) do payload[i] = u8(i * 29 + 67)
-		if !expect_ok(t, upload_queue_write_timestamp(&ring, &destroy_ts[0]), "write_timestamp (destroy 0)") do return
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = len(payload)}, payload[:]), "upload (destroy)") do return
-		if !expect_ok(t, upload_queue_write_timestamp(&ring, &destroy_ts[1]), "write_timestamp (destroy 1)") do return
-		testing.expect_value(t, upload_queue_stats(&ring).pending_operations, u32(1))
-		upload_queue_destroy(&ring)
+		if !expect_ok(t, gpu.upload_queue_write_timestamp(&ring, &destroy_ts[0]), "write_timestamp (destroy 0)") do return
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = len(payload)}, payload[:]), "upload (destroy)") do return
+		if !expect_ok(t, gpu.upload_queue_write_timestamp(&ring, &destroy_ts[1]), "write_timestamp (destroy 1)") do return
+		testing.expect_value(t, gpu.upload_queue_stats(&ring).pending_operations, u32(1))
+		gpu.upload_queue_destroy(&ring)
 		testing.expect(t, destroy_ts[0] != SENTINEL && destroy_ts[1] != SENTINEL && destroy_ts[0] <= destroy_ts[1], "destroy retrieved timestamps")
-		testing.expect_value(t, upload_queue_stats(&ring).capacity, u64(0))
+		testing.expect_value(t, gpu.upload_queue_stats(&ring).capacity, u64(0))
 	}
 
 	// 4. Custom submission handoff callback.
 	{
-		ring, rq_err := upload_queue_init(device, 256)
+		ring, rq_err := gpu.upload_queue_init(device, 256)
 		if !expect_ok(t, rq_err, "upload_queue_init (handoff)") do return
-		defer upload_queue_destroy(&ring)
+		defer gpu.upload_queue_destroy(&ring)
 
 		callback_submissions: u32 = 0
 		handoff_proc :: proc(
 			userdata:   rawptr,
-			device:     ^Device,
-			commands:   ^Command_Buffer,
-			completion: Timeline_Point,
-			queue:      Queue,
+			device:     ^gpu.Device,
+			commands:   ^gpu.Command_Buffer,
+			completion: gpu.Timeline_Point,
+			queue:      gpu.Queue,
 			loc := #caller_location,
-		) -> Error {
+		) -> gpu.Error {
 			(^u32)(userdata)^ += 1
-			return submit(device, {commands = {commands}, completion = completion}, queue, loc)
+			return gpu.submit(device, {commands = {commands}, completion = completion}, queue, loc)
 		}
 
-		upload_queue_set_submit_callback(&ring, handoff_proc, &callback_submissions)
+		gpu.upload_queue_set_submit_callback(&ring, handoff_proc, &callback_submissions)
 		bytes: [1024]u8
 		for i in 0 ..< len(bytes) do bytes[i] = u8(i * 17)
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = len(bytes)}, bytes[:]), "upload (handoff)") do return
-		if !expect_ok(t, upload_queue_wait(&ring), "wait (handoff)") do return
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = len(bytes)}, bytes[:]), "upload (handoff)") do return
+		if !expect_ok(t, gpu.upload_queue_wait(&ring), "wait (handoff)") do return
 		testing.expect_value(t, callback_submissions, u32(4))
-		testing.expect_value(t, upload_queue_stats(&ring).submissions, u64(4))
+		testing.expect_value(t, gpu.upload_queue_stats(&ring).submissions, u64(4))
 
-		upload_queue_set_submit_callback(&ring, nil)
+		gpu.upload_queue_set_submit_callback(&ring, nil)
 		bytes[0] = 123
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = 4}, bytes[:4]), "upload (default)") do return
-		if !expect_ok(t, upload_queue_wait(&ring), "wait (default)") do return
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = 4}, bytes[:4]), "upload (default)") do return
+		if !expect_ok(t, gpu.upload_queue_wait(&ring), "wait (default)") do return
 		testing.expect_value(t, callback_submissions, u32(4))
-		testing.expect_value(t, upload_queue_stats(&ring).submissions, u64(5))
+		testing.expect_value(t, gpu.upload_queue_stats(&ring).submissions, u64(5))
 	}
 }
 
 @(test)
 test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
-	device, err := create_device()
+	device, err := gpu.create_device()
 	if !expect_ok(t, err, "create_device") do return
-	defer destroy_device(device)
+	defer gpu.destroy_device(device)
 
-	compute_pso, cpso_err := create_compute_pso(device, {
+	compute_pso, cpso_err := gpu.create_compute_pso(device, {
 		code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
 		entry_point = "computeMain",
 	})
 	if !expect_ok(t, cpso_err, "create_compute_pso") do return
-	defer destroy_pso(compute_pso)
+	defer gpu.destroy_pso(compute_pso)
 
 	TEX_W :: 4
 	TEX_H :: 4
 	PIXEL_COUNT :: TEX_W * TEX_H
 
-	tex_heap, th_err := create_texture_heap(device, 4 * 1024 * 1024)
+	tex_heap, th_err := gpu.create_texture_heap(device, 4 * 1024 * 1024)
 	if !expect_ok(t, th_err, "create_texture_heap") do return
-	defer destroy_texture_heap(tex_heap)
+	defer gpu.destroy_texture_heap(tex_heap)
 
-	storage_tex, st_err := create_texture(device, {
+	storage_tex, st_err := gpu.create_texture(device, {
 		extent = {TEX_W, TEX_H, 1},
 		format = .Rgba8_Unorm,
 		usage  = {.Storage, .Transfer_Source, .Transfer_Destination},
 	}, tex_heap, 0)
 	if !expect_ok(t, st_err, "create_texture (storage)") do return
-	defer destroy_texture(storage_tex)
+	defer gpu.destroy_texture(storage_tex)
 
-	tex_desc_heap, tdh_err := create_texture_descriptor_heap(device, 4)
+	tex_desc_heap, tdh_err := gpu.create_texture_descriptor_heap(device, 4)
 	if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
-	defer destroy_texture_descriptor_heap(tex_desc_heap)
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write storage descriptor") do return
+	defer gpu.destroy_texture_descriptor_heap(tex_desc_heap)
+	if !expect_ok(t, gpu.write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write storage descriptor") do return
 
-	gpu_buf, gb_err := create_gpu_heap(device, 4096, .Gpu_Only)
+	gpu_buf, gb_err := gpu.create_gpu_heap(device, 4096, .Gpu_Only)
 	if !expect_ok(t, gb_err, "create_gpu_heap (gpu_only)") do return
-	defer destroy_gpu_heap(gpu_buf)
+	defer gpu.destroy_gpu_heap(gpu_buf)
 
-	readback, rb_err := create_gpu_heap(device, 4096, .Readback)
+	readback, rb_err := gpu.create_gpu_heap(device, 4096, .Readback)
 	if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-	defer destroy_gpu_heap(readback)
+	defer gpu.destroy_gpu_heap(readback)
 
-	pool, pool_err := create_command_pool(device, .Main)
+	pool, pool_err := gpu.create_command_pool(device, .Main)
 	if !expect_ok(t, pool_err, "create_command_pool") do return
-	defer destroy_command_pool(pool)
-	timeline, tl_err := create_timeline_semaphore(device)
+	defer gpu.destroy_command_pool(pool)
+	timeline, tl_err := gpu.create_timeline_semaphore(device)
 	if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-	defer destroy_timeline_semaphore(timeline)
+	defer gpu.destroy_timeline_semaphore(timeline)
 	tl_val: u64 = 0
 
 	// Initialize storage texture on .Main before compute uploads.
 	{
-		cmd, cmd_err := begin_commands(pool)
+		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands (init tex)") do return
-		initialize_texture(cmd, storage_tex)
-		if !expect_ok(t, end_commands(cmd), "end_commands (init tex)") do return
+		gpu.initialize_texture(cmd, storage_tex)
+		if !expect_ok(t, gpu.end_commands(cmd), "end_commands (init tex)") do return
 		tl_val += 1
-		if !expect_ok(t, submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (init tex)") do return
-		if !expect_ok(t, wait_timeline({semaphore = timeline, value = tl_val}), "wait (init tex)") do return
-		if !expect_ok(t, reset_command_pool(pool), "reset (init tex)") do return
+		if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (init tex)") do return
+		if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = tl_val}), "wait (init tex)") do return
+		if !expect_ok(t, gpu.reset_command_pool(pool), "reset (init tex)") do return
 	}
 
 	// 1. Transfer -> Compute (begin_compute/end_compute) -> Compute (with_compute) -> Transfer in one batch.
 	{
-		ring, rq_err := upload_queue_init(device, 1024, .Main)
+		ring, rq_err := gpu.upload_queue_init(device, 1024, .Main)
 		if !expect_ok(t, rq_err, "upload_queue_init (compute)") do return
-		defer upload_queue_destroy(&ring)
+		defer gpu.upload_queue_destroy(&ring)
 
 		initial: [PIXEL_COUNT]u32
 		for i in 0 ..< PIXEL_COUNT do initial[i] = u32(i)
-		gpu_values := mem_as_slice(gpu_buf.range, u32, PIXEL_COUNT)
-		if !expect_ok(t, upload_queue_buffer(&ring, gpu_values, initial[:]), "upload initial values") do return
+		gpu_values := gpu.mem_as_slice(gpu_buf.range, u32, PIXEL_COUNT)
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, gpu_values, initial[:]), "upload initial values") do return
 
 		// First compute pass via begin_compute / end_compute (TEST_SHADER_CS computes v = v * 2 + 7).
-		cmd, staging, bc_err := upload_queue_begin_compute(&ring, size_of(Test_Compute_Root))
+		cmd, staging, bc_err := gpu.upload_queue_begin_compute(&ring, size_of(Test_Compute_Root))
 		if !expect_ok(t, bc_err, "upload_queue_begin_compute") do return
-		testing.expect(t, uintptr(staging.gpu.ptr) % UPLOAD_QUEUE_ALIGNMENT == 0, "compute staging aligned to 16 bytes")
-		root := mem_as_ptr(staging, Test_Compute_Root)
+		testing.expect(t, uintptr(staging.gpu.ptr) % gpu.UPLOAD_QUEUE_ALIGNMENT == 0, "compute staging aligned to 16 bytes")
+		root := gpu.mem_as_ptr(staging, Test_Compute_Root)
 		root.cpu^ = {
 			values       = gpu_values.ptr,
 			count        = PIXEL_COUNT,
@@ -2957,22 +3006,22 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 			width        = TEX_W,
 			height       = TEX_H,
 		}
-		set_texture_descriptor_heap(cmd, tex_desc_heap)
-		bind_pso(cmd, compute_pso)
-		dispatch(cmd, root, {1, 1, 1})
-		upload_queue_end_compute(&ring)
+		gpu.set_texture_descriptor_heap(cmd, tex_desc_heap)
+		gpu.bind_pso(cmd, compute_pso)
+		gpu.dispatch(cmd, root, {1, 1, 1})
+		gpu.upload_queue_end_compute(&ring)
 
 		// Second compute pass via upload_queue_with_compute (computes v = (v * 2 + 7) * 2 + 7 = i * 4 + 21).
 		Compute_Ctx :: struct {
-			pso:      ^PSO,
-			desc:     ^Texture_Descriptor_Heap,
+			pso:      ^gpu.PSO,
+			desc:     ^gpu.Texture_Descriptor_Heap,
 			values:   rawptr,
 			executed: u32,
 		}
 		ctx := Compute_Ctx{pso = compute_pso, desc = tex_desc_heap, values = gpu_values.ptr}
-		if !expect_ok(t, upload_queue_with_compute(&ring, size_of(Test_Compute_Root), &ctx, proc(c: ^Command_Buffer, st: Mem_Ptr, u: ^Compute_Ctx) {
+		if !expect_ok(t, gpu.upload_queue_with_compute(&ring, size_of(Test_Compute_Root), &ctx, proc(c: ^gpu.Command_Buffer, st: gpu.Mem_Ptr, u: ^Compute_Ctx) {
 			u.executed += 1
-			r := mem_as_ptr(st, Test_Compute_Root)
+			r := gpu.mem_as_ptr(st, Test_Compute_Root)
 			r.cpu^ = {
 				values       = u.values,
 				count        = PIXEL_COUNT,
@@ -2980,33 +3029,33 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 				width        = TEX_W,
 				height       = TEX_H,
 			}
-			set_texture_descriptor_heap(c, u.desc)
-			bind_pso(c, u.pso)
-			dispatch(c, r, {1, 1, 1})
+			gpu.set_texture_descriptor_heap(c, u.desc)
+			gpu.bind_pso(c, u.pso)
+			gpu.dispatch(c, r, {1, 1, 1})
 		}), "upload_queue_with_compute") { return }
 		testing.expect_value(t, ctx.executed, u32(1))
 
 		// Trailing transfer overwrite of first 4 elements inside the same batch.
 		replacement := [4]u32{0x12345678, 0x9abcdef0, 0x31415926, 0x27182818}
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = gpu_values.ptr, size = size_of(replacement)}, slice.to_bytes(replacement[:])), "upload replacement") do return
-		s := upload_queue_stats(&ring)
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = gpu_values.ptr, size = size_of(replacement)}, slice.to_bytes(replacement[:])), "upload replacement") do return
+		s := gpu.upload_queue_stats(&ring)
 		testing.expect_value(t, s.submissions, u64(0))
 		testing.expect_value(t, s.pending_operations, u32(4))
 
-		uploaded, fl_err := upload_queue_flush(&ring)
+		uploaded, fl_err := gpu.upload_queue_flush(&ring)
 		if !expect_ok(t, fl_err, "flush (compute)") do return
 
-		rb_cmd, rc_err := begin_commands(pool)
+		rb_cmd, rc_err := gpu.begin_commands(pool)
 		if !expect_ok(t, rc_err, "begin_commands (compute rb)") do return
-		rb_vals := mem_as_slice(readback.range, u32, PIXEL_COUNT)
-		copy_memory(rb_cmd, gpu_values, rb_vals)
-		barrier(rb_cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-		if !expect_ok(t, end_commands(rb_cmd), "end_commands (compute rb)") do return
+		rb_vals := gpu.mem_as_slice(readback.range, u32, PIXEL_COUNT)
+		gpu.copy_memory(rb_cmd, gpu_values, rb_vals)
+		gpu.barrier(rb_cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, gpu.end_commands(rb_cmd), "end_commands (compute rb)") do return
 		tl_val += 1
-		if !expect_ok(t, submit(device, {commands = {rb_cmd}, waits = {uploaded}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (compute rb)") do return
-		if !expect_ok(t, wait_timeline({semaphore = timeline, value = tl_val}), "wait (compute rb)") do return
-		if !expect_ok(t, reset_command_pool(pool), "reset (compute rb)") do return
-		if !expect_ok(t, upload_queue_wait(&ring), "wait ring (compute)") do return
+		if !expect_ok(t, gpu.submit(device, {commands = {rb_cmd}, waits = {uploaded}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (compute rb)") do return
+		if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = tl_val}), "wait (compute rb)") do return
+		if !expect_ok(t, gpu.reset_command_pool(pool), "reset (compute rb)") do return
+		if !expect_ok(t, gpu.upload_queue_wait(&ring), "wait ring (compute)") do return
 
 		for i in 0 ..< 4 {
 			testing.expect_value(t, rb_vals.cpu[i], replacement[i])
@@ -3016,15 +3065,15 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 		}
 
 		// Tight-ring compute wrap check: 5 reservations on a 64-byte ring must auto-flush and stay bounded.
-		wrap_ring, wr_err := upload_queue_init(device, 64, .Main)
+		wrap_ring, wr_err := gpu.upload_queue_init(device, 64, .Main)
 		if !expect_ok(t, wr_err, "upload_queue_init (compute wrap)") do return
-		defer upload_queue_destroy(&wrap_ring)
+		defer gpu.upload_queue_destroy(&wrap_ring)
 		for i in 0 ..< PIXEL_COUNT do initial[i] = u32(i)
-		if !expect_ok(t, upload_queue_buffer(&wrap_ring, gpu_values, initial[:]), "upload wrap initial") do return
+		if !expect_ok(t, gpu.upload_queue_buffer(&wrap_ring, gpu_values, initial[:]), "upload wrap initial") do return
 		for _ in 0 ..< 3 {
-			if !expect_ok(t, upload_queue_with_compute(&wrap_ring, 64, &ctx, proc(c: ^Command_Buffer, st: Mem_Ptr, u: ^Compute_Ctx) {
+			if !expect_ok(t, gpu.upload_queue_with_compute(&wrap_ring, 64, &ctx, proc(c: ^gpu.Command_Buffer, st: gpu.Mem_Ptr, u: ^Compute_Ctx) {
 				u.executed += 1
-				r := mem_as_ptr(st, Test_Compute_Root)
+				r := gpu.mem_as_ptr(st, Test_Compute_Root)
 				r.cpu^ = {
 					values       = u.values,
 					count        = PIXEL_COUNT,
@@ -3032,25 +3081,25 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 					width        = TEX_W,
 					height       = TEX_H,
 				}
-				set_texture_descriptor_heap(c, u.desc)
-				bind_pso(c, u.pso)
-				dispatch(c, r, {1, 1, 1})
+				gpu.set_texture_descriptor_heap(c, u.desc)
+				gpu.bind_pso(c, u.pso)
+				gpu.dispatch(c, r, {1, 1, 1})
 			}), "upload_queue_with_compute (wrap)") { return }
 		}
-		if !expect_ok(t, upload_queue_wait(&wrap_ring), "wait wrap_ring") do return
-		ws := upload_queue_stats(&wrap_ring)
+		if !expect_ok(t, gpu.upload_queue_wait(&wrap_ring), "wait wrap_ring") do return
+		ws := gpu.upload_queue_stats(&wrap_ring)
 		testing.expect(t, ws.peak_bytes <= 64 && ws.submissions >= 4, "tight-ring compute wraps stay bounded")
 		testing.expect_value(t, ctx.executed, u32(4))
 
-		rb_cmd2, rc2_err := begin_commands(pool)
+		rb_cmd2, rc2_err := gpu.begin_commands(pool)
 		if !expect_ok(t, rc2_err, "begin_commands (wrap rb)") do return
-		copy_memory(rb_cmd2, gpu_values, rb_vals)
-		barrier(rb_cmd2, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-		if !expect_ok(t, end_commands(rb_cmd2), "end_commands (wrap rb)") do return
+		gpu.copy_memory(rb_cmd2, gpu_values, rb_vals)
+		gpu.barrier(rb_cmd2, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, gpu.end_commands(rb_cmd2), "end_commands (wrap rb)") do return
 		tl_val += 1
-		if !expect_ok(t, submit(device, {commands = {rb_cmd2}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (wrap rb)") do return
-		if !expect_ok(t, wait_timeline({semaphore = timeline, value = tl_val}), "wait (wrap rb)") do return
-		if !expect_ok(t, reset_command_pool(pool), "reset (wrap rb)") do return
+		if !expect_ok(t, gpu.submit(device, {commands = {rb_cmd2}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (wrap rb)") do return
+		if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = tl_val}), "wait (wrap rb)") do return
+		if !expect_ok(t, gpu.reset_command_pool(pool), "reset (wrap rb)") do return
 		for i in 0 ..< PIXEL_COUNT {
 			// 3 passes of v = v * 2 + 7 => 8*i + 49.
 			testing.expect_value(t, rb_vals.cpu[i], u32(i) * 8 + 49)
@@ -3058,59 +3107,59 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 	}
 
 	// 2. Cross-queue uploads on .Compute and .Transfer consumed on .Main via Submit_Desc.waits.
-	for role in ([2]Queue{.Compute, .Transfer}) {
-		ring, rq_err := upload_queue_init(device, 256, role, 3)
+	for role in ([2]gpu.Queue{.Compute, .Transfer}) {
+		ring, rq_err := gpu.upload_queue_init(device, 256, role, 3)
 		if !expect_ok(t, rq_err, "upload_queue_init (cross-queue)") do return
 
 		values: [64]u32
 		for i in 0 ..< len(values) do values[i] = u32(i) * 0x91a60723 + u32(role) * 13 + 11
 		expected_bytes := slice.to_bytes(values[:])
-		if !expect_ok(t, upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = u64(len(expected_bytes))}, expected_bytes), "upload cross-queue buf") do return
+		if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = gpu_buf.range.gpu.ptr, size = u64(len(expected_bytes))}, expected_bytes), "upload cross-queue buf") do return
 
 		tex_pixels: [PIXEL_COUNT][4]u8
 		for i in 0 ..< PIXEL_COUNT do tex_pixels[i] = {u8(i * 11 + int(role)), u8(i * 7 + 3), u8(200 - i), 255}
-		if !expect_ok(t, upload_queue_texture(&ring, storage_tex, slice.to_bytes(tex_pixels[:])), "upload cross-queue tex") do return
+		if !expect_ok(t, gpu.upload_queue_texture(&ring, storage_tex, slice.to_bytes(tex_pixels[:])), "upload cross-queue tex") do return
 
-		uploaded, fl_err := upload_queue_flush(&ring)
+		uploaded, fl_err := gpu.upload_queue_flush(&ring)
 		if !expect_ok(t, fl_err, "flush cross-queue") do return
-		empty_fl, efl_err := upload_queue_flush(&ring)
+		empty_fl, efl_err := gpu.upload_queue_flush(&ring)
 		if !expect_ok(t, efl_err, "empty flush") do return
 		testing.expect_value(t, empty_fl, uploaded)
 
-		rb_cmd, rc_err := begin_commands(pool)
+		rb_cmd, rc_err := gpu.begin_commands(pool)
 		if !expect_ok(t, rc_err, "begin_commands (cross-queue rb)") do return
-		rb_vals := mem_as_slice(readback.range, u32, len(values), 0)
-		rb_px   := mem_as_slice(readback.range, [4]u8, PIXEL_COUNT, 1024)
-		copy_memory_raw(rb_cmd, gpu_buf.range.gpu, rb_vals.gpu, u64(len(expected_bytes)))
-		copy_texture_to_memory(rb_cmd, storage_tex, rb_px.gpu)
-		barrier(rb_cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-		if !expect_ok(t, end_commands(rb_cmd), "end_commands (cross-queue rb)") do return
+		rb_vals := gpu.mem_as_slice(readback.range, u32, len(values), 0)
+		rb_px   := gpu.mem_as_slice(readback.range, [4]u8, PIXEL_COUNT, 1024)
+		gpu.copy_memory_raw(rb_cmd, gpu_buf.range.gpu, rb_vals.gpu, u64(len(expected_bytes)))
+		gpu.copy_texture_to_memory(rb_cmd, storage_tex, rb_px.gpu)
+		gpu.barrier(rb_cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, gpu.end_commands(rb_cmd), "end_commands (cross-queue rb)") do return
 
 		tl_val += 1
-		if !expect_ok(t, submit(device, {commands = {rb_cmd}, waits = {uploaded}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (cross-queue rb)") do return
-		if !expect_ok(t, wait_timeline({semaphore = timeline, value = tl_val}), "wait (cross-queue rb)") do return
-		if !expect_ok(t, reset_command_pool(pool), "reset (cross-queue rb)") do return
-		upload_queue_destroy(&ring)
+		if !expect_ok(t, gpu.submit(device, {commands = {rb_cmd}, waits = {uploaded}, completion = {semaphore = timeline, value = tl_val}}, .Main), "submit (cross-queue rb)") do return
+		if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = tl_val}), "wait (cross-queue rb)") do return
+		if !expect_ok(t, gpu.reset_command_pool(pool), "reset (cross-queue rb)") do return
+		gpu.upload_queue_destroy(&ring)
 
 		for i in 0 ..< len(values) do testing.expect_value(t, rb_vals.cpu[i], values[i])
 		for i in 0 ..< PIXEL_COUNT do testing.expect_value(t, rb_px.cpu[i], tex_pixels[i])
 	}
 
 	// 3. Gated max_pending_batches check when a second independent hardware queue exists.
-	caps := get_device_caps(device)
+	caps := gpu.get_device_caps(device)
 	if caps.has_dedicated_compute_queue || caps.has_dedicated_transfer_queue {
-		unblock_queue: Queue = .Compute if caps.has_dedicated_compute_queue else .Transfer
+		unblock_queue: gpu.Queue = .Compute if caps.has_dedicated_compute_queue else .Transfer
 		for max_batches in ([3]u32{1, 2, 3}) {
-			ring, rq_err := upload_queue_init(device, 1024, .Main, max_batches)
+			ring, rq_err := gpu.upload_queue_init(device, 1024, .Main, max_batches)
 			if !expect_ok(t, rq_err, "upload_queue_init (gated)") do return
-			gate, g_err := create_timeline_semaphore(device)
+			gate, g_err := gpu.create_timeline_semaphore(device)
 			if !expect_ok(t, g_err, "create_timeline_semaphore (gate)") do return
 
-			blocked_cmd, bc_err := begin_commands(pool)
+			blocked_cmd, bc_err := gpu.begin_commands(pool)
 			if !expect_ok(t, bc_err, "begin_commands (blocked)") do return
-			if !expect_ok(t, end_commands(blocked_cmd), "end_commands (blocked)") do return
+			if !expect_ok(t, gpu.end_commands(blocked_cmd), "end_commands (blocked)") do return
 			tl_val += 1
-			if !expect_ok(t, submit(device, {
+			if !expect_ok(t, gpu.submit(device, {
 				commands   = {blocked_cmd},
 				waits      = {{semaphore = gate, value = 1}},
 				completion = {semaphore = timeline, value = tl_val},
@@ -3118,28 +3167,28 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 
 			for b: u32 = 0; b < max_batches; b += 1 {
 				v := u32(0xcafe0000) + b
-				if !expect_ok(t, upload_queue_buffer(&ring, {
+				if !expect_ok(t, gpu.upload_queue_buffer(&ring, {
 					ptr  = rawptr(uintptr(gpu_buf.range.gpu.ptr) + uintptr(u64(b) * size_of(u32))),
 					size = size_of(u32),
 				}, mem.ptr_to_bytes(&v)), "upload gated") { return }
-				if _, err = upload_queue_flush(&ring); !expect_ok(t, err, "flush gated") do return
+				if _, err = gpu.upload_queue_flush(&ring); !expect_ok(t, err, "flush gated") do return
 			}
-			gs := upload_queue_stats(&ring)
+			gs := gpu.upload_queue_stats(&ring)
 			testing.expect_value(t, gs.pending_batches, max_batches)
 			testing.expect_value(t, gs.waits, u64(0))
 
 			// Signal gate from the independent queue, then enqueue one more upload which must reuse a slot.
-			if !expect_ok(t, submit(device, {completion = {semaphore = gate, value = 1}}, unblock_queue), "signal gate") do return
+			if !expect_ok(t, gpu.submit(device, {completion = {semaphore = gate, value = 1}}, unblock_queue), "signal gate") do return
 			final_v := u32(0x1973abcd)
-			if !expect_ok(t, upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 256), size = size_of(u32)}, mem.ptr_to_bytes(&final_v)), "upload after gate") do return
-			after_s := upload_queue_stats(&ring)
+			if !expect_ok(t, gpu.upload_queue_buffer(&ring, {ptr = rawptr(uintptr(gpu_buf.range.gpu.ptr) + 256), size = size_of(u32)}, mem.ptr_to_bytes(&final_v)), "upload after gate") do return
+			after_s := gpu.upload_queue_stats(&ring)
 			testing.expect(t, after_s.pending_batches < max_batches && after_s.pending_operations == 1, "completed slot reused after gate")
 
-			if !expect_ok(t, upload_queue_wait(&ring), "wait gated") do return
-			if !expect_ok(t, wait_timeline({semaphore = timeline, value = tl_val}), "wait blocked") do return
-			if !expect_ok(t, reset_command_pool(pool), "reset blocked") do return
-			destroy_timeline_semaphore(gate)
-			upload_queue_destroy(&ring)
+			if !expect_ok(t, gpu.upload_queue_wait(&ring), "wait gated") do return
+			if !expect_ok(t, gpu.wait_timeline({semaphore = timeline, value = tl_val}), "wait blocked") do return
+			if !expect_ok(t, gpu.reset_command_pool(pool), "reset blocked") do return
+			gpu.destroy_timeline_semaphore(gate)
+			gpu.upload_queue_destroy(&ring)
 		}
 	}
 }
@@ -3152,68 +3201,84 @@ test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
 	tracked_alloc := mem.tracking_allocator(&track)
 
 	{
-		device, err := create_device(allocator = tracked_alloc)
+		device, err := gpu.create_device(allocator = tracked_alloc)
 		if !expect_ok(t, err, "create_device") do return
-		defer destroy_device(device)
+		defer gpu.destroy_device(device)
 
-		// 1. Validate shader package error handling (invalid header, heap-only vs fallback mismatch).
-		bad_pkg := [4]u32{SHADER_PACKAGE_MAGIC, 99, 20, 0}
-		_, bad_err := resolve_shader_code(device, slice.to_bytes(bad_pkg[:]))
-		_, is_bad_unsup := bad_err.(Unsupported_Error)
+		// 1. Validate shader package error handling through the public PSO API (invalid header, heap-only vs fallback mismatch).
+		caps := gpu.get_device_caps(device)
+		bad_pkg := [4]u32{TEST_SHADER_PACKAGE_MAGIC, 99, 20, 0}
+		bad_pso, bad_err := gpu.create_graphics_pso(device, {
+			vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
+			fragment      = {code = slice.to_bytes(bad_pkg[:]), entry_point = "fragmentMain"},
+			color_targets = {{format = .Rgba8_Unorm}},
+		})
+		if bad_pso != nil do gpu.destroy_pso(bad_pso)
+		_, is_bad_unsup := bad_err.(gpu.Unsupported_Error)
 		testing.expect(t, is_bad_unsup, "corrupt WVKS package must return Unsupported_Error")
 
-		heap_spv, buffer_spv, is_pkg, valid := unpack_shader_package(slice.to_bytes(TEST_SHADER_FS_SPV_WORDS))
+		heap_spv, buffer_spv, is_pkg, valid := test_unpack_shader_package(slice.to_bytes(TEST_SHADER_FS_SPV_WORDS))
 		testing.expect(t, is_pkg && valid && len(heap_spv) > 0 && len(buffer_spv) > 0, "valid TEST_SHADER_FS package")
 
 		// Build a 4-byte aligned heap-only WVKS package and verify fallback rejects it while native accepts it.
 		heap_only_words := make([]u32, 4 + len(heap_spv) / size_of(u32), context.temp_allocator)
 		defer delete(heap_only_words, context.temp_allocator)
-		heap_only_words[0] = SHADER_PACKAGE_MAGIC
-		heap_only_words[1] = SHADER_PACKAGE_VERSION
+		heap_only_words[0] = TEST_SHADER_PACKAGE_MAGIC
+		heap_only_words[1] = TEST_SHADER_PACKAGE_VERSION
 		heap_only_words[2] = u32(len(heap_spv))
 		heap_only_words[3] = 0
 		mem.copy(&heap_only_words[4], raw_data(heap_spv), len(heap_spv))
 		heap_only_pkg := slice.to_bytes(heap_only_words)
 
-		_, ho_err := resolve_shader_code(device, heap_only_pkg)
-		if device.descriptor_heap {
+		ho_pso, ho_err := gpu.create_graphics_pso(device, {
+			vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
+			fragment      = {code = heap_only_pkg, entry_point = "fragmentMain"},
+			color_targets = {{format = .Rgba8_Unorm}},
+		})
+		if ho_pso != nil do gpu.destroy_pso(ho_pso)
+		if !caps.descriptor_buffer_fallback {
 			testing.expect(t, ho_err == nil, "native descriptor_heap should accept heap-only WVKS package")
 		} else {
-			_, is_ho_unsup := ho_err.(Unsupported_Error)
+			_, is_ho_unsup := ho_err.(gpu.Unsupported_Error)
 			testing.expect(t, is_ho_unsup, "descriptor_buffer fallback must reject heap-only WVKS package")
-			_, raw_heap_err := resolve_shader_code(device, heap_spv)
-			_, is_raw_unsup := raw_heap_err.(Unsupported_Error)
+			raw_pso, raw_heap_err := gpu.create_graphics_pso(device, {
+				vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
+				fragment      = {code = heap_spv, entry_point = "fragmentMain"},
+				color_targets = {{format = .Rgba8_Unorm}},
+			})
+			if raw_pso != nil do gpu.destroy_pso(raw_pso)
+			_, is_raw_unsup := raw_heap_err.(gpu.Unsupported_Error)
 			testing.expect(t, is_raw_unsup, "descriptor_buffer fallback must reject raw descriptor-heap SPIR-V")
 		}
 
 		// 2. Exercise copy_texture_descriptors & copy_sampler_descriptors (cross-heap + overlapping intra-heap).
-		compute_pso, cpso_err := create_compute_pso(device, {
+		compute_pso, cpso_err := gpu.create_compute_pso(device, {
 			code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
 			entry_point = "computeMain",
 		})
 		if !expect_ok(t, cpso_err, "create_compute_pso") do return
-		defer destroy_pso(compute_pso)
+		defer gpu.destroy_pso(compute_pso)
 
-		graphics_pso, gpso_err := create_graphics_pso(device, {
+		graphics_pso, gpso_err := gpu.create_graphics_pso(device, {
 			vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
 			fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
 			color_targets = {{format = .Rgba8_Unorm}},
 			rasterization = {cull = .None},
 		})
 		if !expect_ok(t, gpso_err, "create_graphics_pso") do return
-		defer destroy_pso(graphics_pso)
+		defer gpu.destroy_pso(graphics_pso)
 
-		data_heap, dh_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+		data_heap, dh_err := gpu.create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
 		if !expect_ok(t, dh_err, "create_gpu_heap (data)") do return
-		defer destroy_gpu_heap(data_heap)
+		defer gpu.destroy_gpu_heap(data_heap)
 
-		rb_heap, rb_err := create_gpu_heap(device, 64 * 1024, .Readback)
+		rb_heap, rb_err := gpu.create_gpu_heap(device, 64 * 1024, .Readback)
 		if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
-		defer destroy_gpu_heap(rb_heap)
+		defer gpu.destroy_gpu_heap(rb_heap)
 
-		tex_heap, th_err := create_texture_heap(device, 8 * 1024 * 1024)
+		tex_heap, th_err := gpu.create_texture_heap(device, 8 * 1024 * 1024)
 		if !expect_ok(t, th_err, "create_texture_heap") do return
-		defer destroy_texture_heap(tex_heap)
+		defer gpu.destroy_texture_heap(tex_heap)
 
 		TEX_W :: 4
 		TEX_H :: 4
@@ -3226,7 +3291,7 @@ test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
 			usage  = {.Storage, .Sampled, .Transfer_Source},
 		})
 		if !expect_ok(t, st_err, "create storage_tex") do return
-		defer destroy_texture(storage_tex)
+		defer gpu.destroy_texture(storage_tex)
 
 		sampled_tex, smp_err := test_place_texture(&tex_cursor, {
 			extent = {TEX_W, TEX_H, 1},
@@ -3234,7 +3299,7 @@ test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
 			usage  = {.Sampled, .Transfer_Destination},
 		})
 		if !expect_ok(t, smp_err, "create sampled_tex") do return
-		defer destroy_texture(sampled_tex)
+		defer gpu.destroy_texture(sampled_tex)
 
 		color_tex, col_err := test_place_texture(&tex_cursor, {
 			extent = {TEX_W, TEX_H, 1},
@@ -3242,29 +3307,29 @@ test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
 			usage  = {.Color_Attachment, .Transfer_Source},
 		})
 		if !expect_ok(t, col_err, "create color_tex") do return
-		defer destroy_texture(color_tex)
+		defer gpu.destroy_texture(color_tex)
 
-		color_view, view_err := create_render_view(color_tex)
+		color_view, view_err := gpu.create_render_view(color_tex)
 		if !expect_ok(t, view_err, "create_render_view") do return
-		defer destroy_render_view(color_view)
+		defer gpu.destroy_render_view(color_view)
 
-		src_tex_heap, sth_err := create_texture_descriptor_heap(device, 8)
+		src_tex_heap, sth_err := gpu.create_texture_descriptor_heap(device, 8)
 		if !expect_ok(t, sth_err, "create src texture descriptor heap") do return
-		dst_tex_heap, dth_err := create_texture_descriptor_heap(device, 12)
+		dst_tex_heap, dth_err := gpu.create_texture_descriptor_heap(device, 12)
 		if !expect_ok(t, dth_err, "create dst texture descriptor heap") do return
-		defer destroy_texture_descriptor_heap(dst_tex_heap)
+		defer gpu.destroy_texture_descriptor_heap(dst_tex_heap)
 
-		src_smp_heap, ssh_err := create_sampler_descriptor_heap(device, 4)
+		src_smp_heap, ssh_err := gpu.create_sampler_descriptor_heap(device, 4)
 		if !expect_ok(t, ssh_err, "create src sampler descriptor heap") do return
-		dst_smp_heap, dsh_err := create_sampler_descriptor_heap(device, 6)
+		dst_smp_heap, dsh_err := gpu.create_sampler_descriptor_heap(device, 6)
 		if !expect_ok(t, dsh_err, "create dst sampler descriptor heap") do return
-		defer destroy_sampler_descriptor_heap(dst_smp_heap)
+		defer gpu.destroy_sampler_descriptor_heap(dst_smp_heap)
 
 		// Populate source heaps: [0]=storage(.Storage), [1]=sampled(.Sampled), [2]=storage(.Sampled).
-		if !expect_ok(t, write_texture_descriptor(src_tex_heap, 0, storage_tex, .Storage), "write src tex 0") do return
-		if !expect_ok(t, write_texture_descriptor(src_tex_heap, 1, sampled_tex, .Sampled), "write src tex 1") do return
-		if !expect_ok(t, write_texture_descriptor(src_tex_heap, 2, storage_tex, .Sampled), "write src tex 2") do return
-		if !expect_ok(t, write_sampler_descriptor(src_smp_heap, 0, {
+		if !expect_ok(t, gpu.write_texture_descriptor(src_tex_heap, 0, storage_tex, .Storage), "write src tex 0") do return
+		if !expect_ok(t, gpu.write_texture_descriptor(src_tex_heap, 1, sampled_tex, .Sampled), "write src tex 1") do return
+		if !expect_ok(t, gpu.write_texture_descriptor(src_tex_heap, 2, storage_tex, .Sampled), "write src tex 2") do return
+		if !expect_ok(t, gpu.write_sampler_descriptor(src_smp_heap, 0, {
 			min_filter = .Nearest,
 			mag_filter = .Nearest,
 			address_u  = .Clamp_To_Edge,
@@ -3272,15 +3337,15 @@ test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
 		}), "write src smp 0") { return }
 
 		// Copy to destination heaps at offset 3 and 2, then destroy source heaps immediately (tests refcounting!).
-		copy_texture_descriptors(src_tex_heap, 0, dst_tex_heap, 3, 3)
-		copy_sampler_descriptors(src_smp_heap, 0, dst_smp_heap, 2, 1)
-		destroy_texture_descriptor_heap(src_tex_heap)
-		destroy_sampler_descriptor_heap(src_smp_heap)
+		gpu.copy_texture_descriptors(src_tex_heap, 0, dst_tex_heap, 3, 3)
+		gpu.copy_sampler_descriptors(src_smp_heap, 0, dst_smp_heap, 2, 1)
+		gpu.destroy_texture_descriptor_heap(src_tex_heap)
+		gpu.destroy_sampler_descriptor_heap(src_smp_heap)
 
 		// Overlapping intra-heap shifts (forward then backward): final live slots at [4]=storage, [5]=sampled, [6]=storage_sampled, smp=[3].
-		copy_texture_descriptors(dst_tex_heap, 3, dst_tex_heap, 5, 3) // [3..5] -> [5..7] (overlap!)
-		copy_texture_descriptors(dst_tex_heap, 5, dst_tex_heap, 4, 3) // [5..7] -> [4..6] (overlap!)
-		copy_sampler_descriptors(dst_smp_heap, 2, dst_smp_heap, 3, 1)
+		gpu.copy_texture_descriptors(dst_tex_heap, 3, dst_tex_heap, 5, 3) // [3..5] -> [5..7] (overlap!)
+		gpu.copy_texture_descriptors(dst_tex_heap, 5, dst_tex_heap, 4, 3) // [5..7] -> [4..6] (overlap!)
+		gpu.copy_sampler_descriptors(dst_smp_heap, 2, dst_smp_heap, 3, 1)
 
 		data_cursor := Test_Linear_Cursor{mem = data_heap.range}
 		values := test_alloc_slice(&data_cursor, u32, PIXEL_COUNT)
@@ -3313,28 +3378,28 @@ test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
 		rb_cursor := Test_Linear_Cursor{mem = rb_heap.range}
 		rb_pixels := test_alloc_slice(&rb_cursor, [4]u8, PIXEL_COUNT)
 
-		pool, pool_err := create_command_pool(device, .Main, allocator = tracked_alloc)
+		pool, pool_err := gpu.create_command_pool(device, .Main, allocator = tracked_alloc)
 		if !expect_ok(t, pool_err, "create_command_pool") do return
-		defer destroy_command_pool(pool)
-		timeline, tl_err := create_timeline_semaphore(device)
+		defer gpu.destroy_command_pool(pool)
+		timeline, tl_err := gpu.create_timeline_semaphore(device)
 		if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
-		defer destroy_timeline_semaphore(timeline)
+		defer gpu.destroy_timeline_semaphore(timeline)
 
-		cmd, cmd_err := begin_commands(pool)
+		cmd, cmd_err := gpu.begin_commands(pool)
 		if !expect_ok(t, cmd_err, "begin_commands") do return
-		initialize_texture(cmd, storage_tex)
-		initialize_texture(cmd, sampled_tex)
-		initialize_texture(cmd, color_tex)
-		copy_memory_to_texture(cmd, upload_pixels, sampled_tex)
-		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
+		gpu.initialize_texture(cmd, storage_tex)
+		gpu.initialize_texture(cmd, sampled_tex)
+		gpu.initialize_texture(cmd, color_tex)
+		gpu.copy_memory_to_texture(cmd, upload_pixels, sampled_tex)
+		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
 
-		set_texture_descriptor_heap(cmd, dst_tex_heap)
-		set_sampler_descriptor_heap(cmd, dst_smp_heap)
-		bind_pso(cmd, compute_pso)
-		dispatch(cmd, compute_root, {1, 1, 1})
+		gpu.set_texture_descriptor_heap(cmd, dst_tex_heap)
+		gpu.set_sampler_descriptor_heap(cmd, dst_smp_heap)
+		gpu.bind_pso(cmd, compute_pso)
+		gpu.dispatch(cmd, compute_root, {1, 1, 1})
 
-		barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment}, {.Shader_Read})
-		begin_render_pass(cmd, {
+		gpu.barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment}, {.Shader_Read})
+		gpu.begin_render_pass(cmd, {
 			colors = {{
 				render_view = color_view,
 				load        = .Clear,
@@ -3342,18 +3407,18 @@ test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
 				clear       = {0.0, 0.0, 0.0, 1.0},
 			}},
 		})
-		bind_pso(cmd, graphics_pso)
-		draw(cmd, gfx_root, 3)
-		end_render_pass(cmd)
+		gpu.bind_pso(cmd, graphics_pso)
+		gpu.draw(cmd, gfx_root, 3)
+		gpu.end_render_pass(cmd)
 
-		barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
-		copy_texture_to_memory(cmd, color_tex, rb_pixels)
-		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
-		if !expect_ok(t, end_commands(cmd), "end_commands") do return
+		gpu.barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+		gpu.copy_texture_to_memory(cmd, color_tex, rb_pixels)
+		gpu.barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, gpu.end_commands(cmd), "end_commands") do return
 
-		pt := Timeline_Point{semaphore = timeline, value = 1}
-		if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
-		if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+		pt := gpu.Timeline_Point{semaphore = timeline, value = 1}
+		if !expect_ok(t, gpu.submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+		if !expect_ok(t, gpu.wait_timeline(pt), "wait_timeline") do return
 
 		for i in 0 ..< PIXEL_COUNT {
 			px := rb_pixels.cpu[i]

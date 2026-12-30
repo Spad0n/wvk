@@ -23,14 +23,14 @@ A thin Vulkan 1.3+ abstraction in Odin using Buffer Device Address (BDA) and dua
 Run the unit/GPU test suite (headless):
 
 ```sh
-odin test .
+odin test tests
 ```
 
 Test the `VK_EXT_descriptor_buffer` fallback path or simulate a restricted/mobile Vulkan 1.3 profile (disables optional extensions, descriptor heap & dedicated queues):
 
 ```sh
-odin test . -define:WVK_DISABLE_DESCRIPTOR_HEAP=true
-odin test . -define:WVK_MINIMAL_PROFILE=true
+odin test tests -define:WVK_DISABLE_DESCRIPTOR_HEAP=true
+odin test tests -define:WVK_MINIMAL_PROFILE=true
 ```
 
 Run any of the included examples (no submodule needed for core examples):
