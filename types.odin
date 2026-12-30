@@ -892,24 +892,26 @@ Command_Pool :: struct {
 
 // Opaque placed texture handle created with `create_texture`.
 Texture :: struct {
-	state:       ^Device,
-	image:       vk.Image,
-	width:       u32,
-	height:      u32,
-	depth:       u32,
-	mip_levels:  u32,
-	layer_count: u32,
-	type:        Texture_Type,
-	format:      Format,
+	state:                 ^Device,
+	image:                 vk.Image,
+	width:                 u32,
+	height:                u32,
+	depth:                 u32,
+	mip_levels:            u32,
+	layer_count:           u32,
+	type:                  Texture_Type,
+	format:                Format,
+	depth_only_attachment: bool,
 }
 
 // Opaque 2D render attachment view created with `create_render_view` or owned by a swapchain (`acquire`).
 Render_View :: struct {
-	state:          ^Device,
-	view:           vk.ImageView,
-	width:          u32,
-	height:         u32,
-	swapchain_view: bool,
+	state:                 ^Device,
+	view:                  vk.ImageView,
+	width:                 u32,
+	height:                u32,
+	swapchain_view:        bool,
+	depth_only_attachment: bool,
 }
 
 // Opaque graphics or compute pipeline state object created with `create_*_pso`.

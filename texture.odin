@@ -88,8 +88,9 @@ create_texture :: proc(
 	result.depth       = texture.image_info.extent.depth
 	result.mip_levels  = texture.image_info.mipLevels
 	result.layer_count = texture.image_info.arrayLayers
-	result.type        = desc.type
-	result.format      = desc.format if desc.format != .Undefined else .Rgba8_Unorm
+	result.type                  = desc.type
+	result.format                = actual_format
+	result.depth_only_attachment = actual_usage == {.Depth_Stencil_Attachment}
 
 	if err := vk_check(vk.CreateImage(device.device, &texture.image_info, nil, &result.image), "vkCreateImage", 0, loc); err != nil {
 		free(result, device.allocator, loc)
@@ -121,6 +122,14 @@ destroy_texture :: proc(texture: ^Texture, loc := #caller_location) {
 
 initialize_texture :: proc(commands: ^Command_Buffer, texture: ^Texture, loc := #caller_location) {
 	assert(commands != nil && texture != nil && commands.state == texture.state, "initialize_texture requires valid commands and texture", loc)
+	when DEPTH_RENDER_LAYOUT != .GENERAL {
+		assert(
+			!texture.depth_only_attachment || .GRAPHICS in commands.queue_flags,
+			"initialize_texture on a depth/stencil-only attachment requires a .Main (graphics) queue command buffer",
+			loc,
+		)
+	}
+
 	// Metadata initialization can access aliased storage and must follow any pending memory dependency.
 	flush_barriers(commands, loc)
 	image_barrier := [1]vk.ImageMemoryBarrier2{{
@@ -131,7 +140,7 @@ initialize_texture :: proc(commands: ^Command_Buffer, texture: ^Texture, loc := 
 		dstStageMask        = {.ALL_COMMANDS},
 		dstAccessMask       = {.MEMORY_READ, .MEMORY_WRITE},
 		oldLayout           = .UNDEFINED,
-		newLayout           = .GENERAL,
+		newLayout           = DEPTH_RENDER_LAYOUT if texture.depth_only_attachment else .GENERAL,
 		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
 		image               = texture.image,
@@ -154,9 +163,10 @@ create_render_view :: proc(
 	width := max(texture.width >> desc.mip_level, 1)
 	height := max(texture.height >> desc.mip_level, 1)
 	result := new(Render_View, texture.state.allocator, loc) or_return
-	result.state  = texture.state
-	result.width  = width
-	result.height = height
+	result.state                 = texture.state
+	result.width                 = width
+	result.height                = height
+	result.depth_only_attachment = texture.depth_only_attachment
 
 	view_usage := vk.ImageViewUsageCreateInfo {
 		sType = .IMAGE_VIEW_USAGE_CREATE_INFO,

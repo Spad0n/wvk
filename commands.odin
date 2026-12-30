@@ -441,7 +441,7 @@ begin_render_pass :: proc(
 	depth_attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
 		imageView   = desc.depth.render_view.view if desc.depth.render_view != nil else 0,
-		imageLayout = .GENERAL,
+		imageLayout = DEPTH_RENDER_LAYOUT if (desc.depth.render_view != nil && desc.depth.render_view.depth_only_attachment) else .GENERAL,
 		loadOp      = vk.AttachmentLoadOp(desc.depth.load),
 		storeOp     = vk.AttachmentStoreOp(desc.depth.store),
 		clearValue = {
@@ -453,7 +453,7 @@ begin_render_pass :: proc(
 	stencil_attachment := vk.RenderingAttachmentInfo {
 		sType       = .RENDERING_ATTACHMENT_INFO,
 		imageView   = desc.stencil.render_view.view if desc.stencil.render_view != nil else 0,
-		imageLayout = .GENERAL,
+		imageLayout = DEPTH_RENDER_LAYOUT if (desc.stencil.render_view != nil && desc.stencil.render_view.depth_only_attachment) else .GENERAL,
 		loadOp      = vk.AttachmentLoadOp(desc.stencil.load),
 		storeOp     = vk.AttachmentStoreOp(desc.stencil.store),
 		clearValue = {
