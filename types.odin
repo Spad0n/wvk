@@ -2,7 +2,6 @@ package wvk
 
 import "base:intrinsics"
 import "base:runtime"
-import "core:sync"
 import vk "vendor:vulkan"
 
 // -----------------------------------------------------------------------------
@@ -502,9 +501,9 @@ Device_Caps :: struct {
 	has_dedicated_transfer_queue:       bool,   // `true` if `Queue.Transfer` runs on a dedicated copy-only queue family.
 	copy_texture_granularity:           [3]u32, // Texel-block alignment for dedicated `.Transfer` queue (except mip edges); `{1, 1, 1}` if none.
 	max_push_data_size:                 u64,
-	max_sampled_descriptors:            u32,    // Maximum sampled image slots per `Texture_Descriptor_Heap` (Set 0 binding 0).
-	max_storage_descriptors:            u32,    // Maximum storage image slots per `Texture_Descriptor_Heap` (Set 0 binding 1).
-	max_sampler_descriptors:            u32,    // Maximum sampler slots per `Sampler_Descriptor_Heap` (Set 1 binding 0).
+	max_sampled_descriptors:            u32,    // Maximum texture slots per `Texture_Descriptor_Heap` (sampled or storage).
+	max_storage_descriptors:            u32,    // Maximum storage image slots per `Texture_Descriptor_Heap`.
+	max_sampler_descriptors:            u32,    // Maximum sampler slots per `Sampler_Descriptor_Heap`.
 	texture_heap_alignment:             u64,
 	timestamp_period_ns:                f32,
 	sub_texel_precision_bits:           u32,
@@ -513,6 +512,7 @@ Device_Caps :: struct {
 	texture_compression_astc:           bool,
 	storage_input_output16:             bool,
 	storage_read_without_format:        bool,
+	storage_write_without_format:       bool,
 	vertex_pipeline_stores_and_atomics: bool,
 	shader_demote_to_helper_invocation: bool,
 	draw_indirect_count:                bool, // Optional Vulkan 1.2 core: check before `draw_*_indirect_count`.
@@ -521,6 +521,7 @@ Device_Caps :: struct {
 	storage_push_constant16:            bool, // Optional Vulkan 1.1 core: 16-bit push constant storage (not required for 64-bit BDA roots).
 	unified_image_layouts:              bool, // `true` when `VK_KHR_unified_image_layouts` is enabled.
 	has_swapchain_maintenance:          bool, // `true` when `VK_KHR/EXT_swapchain_maintenance1` is enabled.
+	descriptor_buffer_fallback:         bool, // `false` = native `VK_EXT_descriptor_heap`; `true` = `VK_EXT_descriptor_buffer` fallback.
 }
 
 // Swapchain presentation color space.
@@ -831,26 +832,23 @@ Rendering_Flags :: distinct bit_set[Rendering_Flag; u32]
 // Public Opaque Resource Handle Types
 // -----------------------------------------------------------------------------
 
-// Application-owned bindless texture descriptor heap backed by a Vulkan 1.3 `UPDATE_AFTER_BIND` set (Set 0).
+// Application-owned bindless texture descriptor heap (native `VK_EXT_descriptor_heap` or fallback `VK_EXT_descriptor_buffer`).
 Texture_Descriptor_Heap :: struct {
-	state:            ^Device,
-	mutex:            sync.Mutex,
-	pool:             vk.DescriptorPool,
-	set:              vk.DescriptorSet,
-	sampled_views:    []vk.ImageView,
-	storage_views:    []vk.ImageView,
-	capacity:         u32, // Sampled descriptor capacity (Set 0 binding 0).
-	storage_capacity: u32, // Storage descriptor capacity (Set 0 binding 1).
+	state:          ^Device,
+	storage:        Gpu_Heap,
+	descriptors:    []byte,
+	objects:        []^Descriptor_Object,
+	capacity:       u32,
+	storage_offset: vk.DeviceSize,
 }
 
-// Application-owned bindless sampler descriptor heap backed by a Vulkan 1.3 `UPDATE_AFTER_BIND` set (Set 1).
+// Application-owned bindless sampler descriptor heap (native `VK_EXT_descriptor_heap` or fallback `VK_EXT_descriptor_buffer`).
 Sampler_Descriptor_Heap :: struct {
-	state:    ^Device,
-	mutex:    sync.Mutex,
-	pool:     vk.DescriptorPool,
-	set:      vk.DescriptorSet,
-	samplers: []vk.Sampler,
-	capacity: u32,
+	state:       ^Device,
+	storage:     Gpu_Heap,
+	descriptors: []byte,
+	objects:     []^Descriptor_Object,
+	capacity:    u32,
 }
 
 // Opaque 64-bit timeline semaphore handle created with `create_timeline_semaphore`.
@@ -867,6 +865,7 @@ Command_Buffer :: struct {
 	command_buffer:         vk.CommandBuffer,
 	epilogue:               vk.CommandBuffer,
 	family_index:           u32,
+	queue_flags:            vk.QueueFlags,
 	timestamp_pool:         vk.QueryPool,
 	timestamp_destinations: []^u64,
 	timestamp_results:      []u64,
@@ -874,10 +873,6 @@ Command_Buffer :: struct {
 	swapchain:              ^Swapchain,
 	bound_texture_heap:     ^Texture_Descriptor_Heap,
 	bound_sampler_heap:     ^Sampler_Descriptor_Heap,
-	texture_set_gfx_dirty:  bool,
-	texture_set_comp_dirty: bool,
-	sampler_set_gfx_dirty:  bool,
-	sampler_set_comp_dirty: bool,
 	pending_barrier:        vk.MemoryBarrier2,
 	acquire_barrier:        vk.ImageMemoryBarrier2,
 	submitted:              bool,
@@ -890,6 +885,7 @@ Command_Pool :: struct {
 	state:        ^Device,
 	command_pool: vk.CommandPool,
 	family_index: u32,
+	queue_flags:  vk.QueueFlags,
 	first:        ^Command_Buffer,
 	last:         ^Command_Buffer,
 	next_buffer:  ^Command_Buffer,
@@ -940,8 +936,15 @@ Device :: struct {
 	memory_properties:                 vk.PhysicalDeviceMemoryProperties,
 	physical_properties:               vk.PhysicalDeviceProperties,
 	device_name_buf:                   [vk.MAX_PHYSICAL_DEVICE_NAME_SIZE]u8,
-	texture_set_layout:                vk.DescriptorSetLayout,
-	sampler_set_layout:                vk.DescriptorSetLayout,
+	descriptor_heap:                   bool,
+	maintenance5:                      bool,
+	heap_properties:                   vk.PhysicalDeviceDescriptorHeapPropertiesEXT,
+	descriptor_properties:             vk.PhysicalDeviceDescriptorBufferPropertiesEXT,
+	resource_descriptor_stride:        u64,
+	sampler_descriptor_stride:         u64,
+	descriptor_layouts:                [3]vk.DescriptorSetLayout,
+	descriptor_offsets:                [3]vk.DeviceSize,
+	descriptor_counts:                 [3]u32,
 	pipeline_layout:                   vk.PipelineLayout,
 	buffer_map:                        ^Buffer_Address_Map,
 	max_sampled_descriptors:           u32,

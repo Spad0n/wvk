@@ -341,7 +341,7 @@ init :: proc(
 	}, loc) or_return
 
 	// 2. Isolated bindless descriptor heaps (no slot collisions with the host application).
-	r.tex_desc_heap = gpu.create_texture_descriptor_heap(device, max_textures, 1, loc) or_return
+	r.tex_desc_heap = gpu.create_texture_descriptor_heap(device, max_textures, loc) or_return
 	r.smp_desc_heap = gpu.create_sampler_descriptor_heap(device, 2, loc) or_return
 
 	gpu.write_sampler_descriptor(r.smp_desc_heap, SAMPLER_SLOT_LINEAR, {

@@ -1,4 +1,4 @@
-/* -*- compile-command: "dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T cs_6_6 -E computeMain test_shader.hlsl -Fo test_shader_cs.spv && dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T vs_6_6 -E vertexMain test_shader.hlsl -Fo test_shader_vs.spv && dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T vs_6_6 -E pointVertexMain test_shader.hlsl -Fo test_shader_points_vs.spv && dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T ps_6_6 -E fragmentMain test_shader.hlsl -Fo test_shader_fs.spv" -*- */
+/* -*- compile-command: "python3 tools/compile_shader.py test_shader.hlsl -T cs_6_6 -E computeMain -o test_shader_cs.spv && python3 tools/compile_shader.py test_shader.hlsl -T vs_6_6 -E vertexMain -o test_shader_vs.spv && python3 tools/compile_shader.py test_shader.hlsl -T vs_6_6 -E pointVertexMain -o test_shader_points_vs.spv && python3 tools/compile_shader.py test_shader.hlsl -T ps_6_6 -E fragmentMain -o test_shader_fs.spv" -*- */
 
 #include "shader.hlsl"
 
@@ -81,12 +81,14 @@ PointVertexOut pointVertexMain(uint vid : SV_VertexID)
 float4 fragmentMain(VertexOut input) : SV_Target0
 {
     // Exercise explicit non-uniform texture and sampler helpers alongside uniform gpu_root.
+    // `storage_slot` holds a `.Sampled` descriptor to the compute-written storage texture so this shader
+    // runs natively with VK_EXT_descriptor_heap even when `shaderStorageImageReadWithoutFormat` is false.
     GraphicsRoot root = gpu_root<GraphicsRoot>();
-    Texture2D<float4>   sampled_tex = gpu_texture_2d_nonuniform(root.sampled_slot);
-    RWTexture2D<float4> storage_tex = gpu_rw_texture_2d_rgba8_nonuniform(root.storage_slot);
-    SamplerState        smp         = gpu_sampler_nonuniform(root.sampler_slot);
+    Texture2D<float4> sampled_tex = gpu_texture_2d_nonuniform(root.sampled_slot);
+    Texture2D<float4> storage_tex = gpu_texture_2d_nonuniform(root.storage_slot);
+    SamplerState      smp         = gpu_sampler_nonuniform(root.sampler_slot);
 
     float4 a = sampled_tex.Sample(smp, input.uv);
-    float4 b = storage_tex[uint2(0, 0)];
+    float4 b = storage_tex.Load(int3(0, 0, 0));
     return float4(a.r + b.r, a.g + b.g, a.b + b.b, 1.0f);
 }

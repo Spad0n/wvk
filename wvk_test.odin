@@ -116,6 +116,9 @@ test_device_caps_and_memory_types :: proc(t: ^testing.T) {
 	testing.expect(t, caps.texture_heap_alignment >= 16, "texture_heap_alignment should be at least 16")
 	testing.expect(t, caps.texture_compression_bc || caps.texture_compression_astc, "BC or ASTC compression must be supported")
 
+	when WVK_DISABLE_DESCRIPTOR_HEAP {
+		testing.expect(t, caps.descriptor_buffer_fallback, "WVK_DISABLE_DESCRIPTOR_HEAP should force VK_EXT_descriptor_buffer fallback")
+	}
 	when WVK_DISABLE_DEVICE_ADDRESS_COMMANDS {
 		testing.expect(t, device.buffer_map != nil, "WVK_DISABLE_DEVICE_ADDRESS_COMMANDS should force Buffer_Address_Map fallback")
 	}
@@ -125,6 +128,8 @@ test_device_caps_and_memory_types :: proc(t: ^testing.T) {
 	testing.expect(t, !caps.has_swapchain_maintenance, "headless device should report has_swapchain_maintenance == false")
 	testing.expect_value(t, to_vk_stage({.Dispatch_Indirect}), vk.PipelineStageFlags2{.DRAW_INDIRECT})
 	testing.expect_value(t, to_vk_access({.Host_Write}), vk.AccessFlags2{.HOST_WRITE})
+	testing.expect_value(t, to_vk_access({.Descriptor_Read}, true), vk.AccessFlags2{.SAMPLER_HEAP_READ_EXT, .RESOURCE_HEAP_READ_EXT})
+	testing.expect_value(t, to_vk_access({.Descriptor_Read}, false), vk.AccessFlags2{.DESCRIPTOR_BUFFER_READ_EXT})
 	when WVK_DISABLE_MULTI_QUEUE {
 		testing.expect(t, !caps.has_dedicated_compute_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated compute queue")
 		testing.expect(t, !caps.has_dedicated_transfer_queue, "WVK_DISABLE_MULTI_QUEUE should disable dedicated transfer queue")
@@ -250,12 +255,11 @@ test_device_caps_and_memory_types :: proc(t: ^testing.T) {
 	if !expect_ok(t, tex_err, "create_texture") do return
 	destroy_texture(tex)
 
-	// Verify decoupled storage_capacity parameter.
-	split_tex_heap, desc_err := create_texture_descriptor_heap(device, 8, 2)
-	if !expect_ok(t, desc_err, "create_texture_descriptor_heap(8, 2)") do return
-	defer destroy_texture_descriptor_heap(split_tex_heap)
-	testing.expect_value(t, split_tex_heap.capacity, u32(8))
-	testing.expect_value(t, split_tex_heap.storage_capacity, u32(2))
+	// Verify unified texture descriptor heap capacity.
+	tex_desc_heap, desc_err := create_texture_descriptor_heap(device, 8)
+	if !expect_ok(t, desc_err, "create_texture_descriptor_heap(8)") do return
+	defer destroy_texture_descriptor_heap(tex_desc_heap)
+	testing.expect_value(t, tex_desc_heap.capacity, u32(8))
 }
 
 @(test)
@@ -401,7 +405,7 @@ test_tracking_allocator_caller_location :: proc(t: ^testing.T) {
 		if !expect_ok(t, view_err, "create_render_view") do return
 		defer destroy_render_view(view)
 
-		tdh, tdh_err := create_texture_descriptor_heap(device, 8, 4)
+		tdh, tdh_err := create_texture_descriptor_heap(device, 8)
 		if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
 		defer destroy_texture_descriptor_heap(tdh)
 
@@ -411,6 +415,10 @@ test_tracking_allocator_caller_location :: proc(t: ^testing.T) {
 
 		if !expect_ok(t, write_texture_descriptor(tdh, 0, tex, .Sampled), "write_texture_descriptor") do return
 		if !expect_ok(t, write_sampler_descriptor(sdh, 0, {}), "write_sampler_descriptor") do return
+		copy_texture_descriptors(tdh, 0, tdh, 1, 1)
+		copy_sampler_descriptors(sdh, 0, sdh, 1, 1)
+		if !expect_ok(t, write_texture_descriptor(tdh, 1, tex, .Sampled), "overwrite copied tex descriptor") do return
+		if !expect_ok(t, write_sampler_descriptor(sdh, 1, {min_filter = .Nearest}), "overwrite copied smp descriptor") do return
 
 		cpso, cpso_err := create_compute_pso(device, {
 			code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
@@ -517,7 +525,7 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 	storage_tex, st_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
 		format = .Rgba8_Unorm,
-		usage  = {.Storage, .Transfer_Source},
+		usage  = {.Storage, .Sampled, .Transfer_Source},
 	})
 	if !expect_ok(t, st_err, "create storage_tex") do return
 	defer destroy_texture(storage_tex)
@@ -542,10 +550,11 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 	if !expect_ok(t, view_err, "create_render_view") do return
 	defer destroy_render_view(color_view)
 
-	// Exercise write and slot overwrite for both texture and sampler heaps.
+	// Exercise write and slot overwrite (including .Storage -> .Sampled in the unified namespace).
 	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, storage_tex, .Storage), "write tex 0") do return
 	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write tex 1") do return
 	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 2, sampled_tex, .Sampled), "write tex 2") do return
+	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 3, storage_tex, .Sampled), "write tex 3") do return
 	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, sampled_tex, .Sampled), "overwrite tex 0") do return
 
 	if !expect_ok(t, write_sampler_descriptor(smp_desc_heap, 0, {
@@ -598,7 +607,7 @@ test_vulkan13_bindless_compute_and_graphics_offscreen :: proc(t: ^testing.T) {
 	gfx_root.cpu^ = {
 		vertices     = verts.ptr,
 		sampled_slot = 2,
-		storage_slot = 1,
+		storage_slot = 3,
 		sampler_slot = 2,
 	}
 
@@ -683,62 +692,73 @@ test_spirv_bda_mali_safety :: proc(t: ^testing.T) {
 		TEST_SHADER_POINTS_VS_SPV_WORDS,
 		TEST_SHADER_FS_SPV_WORDS,
 	}
-	for words in shaders {
-		testing.expect(t, len(words) >= 5 && words[0] == SPV_MAGIC, "valid SPIR-V header")
-		psb_cap_count := 0
-		int64_cap_count := 0
-		psb_ptr_count := 0
-		fwd_ptr_count := 0
-		ptr_access_chain_count := 0
-		ptr_array_stride_count := 0
-
-		pointer_ids: [dynamic]u32
-		defer delete(pointer_ids)
-		for pos := 5; pos < len(words); {
-			w0 := words[pos]
-			wc := int(w0 >> 16)
-			op := u16(w0 & 0xFFFF)
-			testing.expect(t, wc > 0 && pos + wc <= len(words), "valid SPIR-V instruction bounds")
-			if wc == 0 || pos + wc > len(words) do break
-			if op == SPV_OP_CAPABILITY && wc >= 2 {
-				if words[pos + 1] == SPV_CAP_PHYSICAL_STORAGE_BUFFER_ADDRESS do psb_cap_count += 1
-				if words[pos + 1] == SPV_CAP_INT64 do int64_cap_count += 1
-			} else if op == SPV_OP_TYPE_POINTER && wc >= 4 {
-				append(&pointer_ids, words[pos + 1])
-				if words[pos + 2] == SPV_STORAGE_CLASS_PHYSICAL_STORAGE_BUF {
-					psb_ptr_count += 1
-				}
-			} else if op == SPV_OP_TYPE_FORWARD_POINTER {
-				fwd_ptr_count += 1
-			} else if op == SPV_OP_PTR_ACCESS_CHAIN {
-				ptr_access_chain_count += 1
-			}
-			pos += wc
+	for pkg_words, shader_idx in shaders {
+		heap_spv, buffer_spv, is_pkg, valid := unpack_shader_package(slice.to_bytes(pkg_words))
+		testing.expect(t, is_pkg && valid && len(heap_spv) > 0 && len(buffer_spv) > 0, "valid dual-backend WVKS shader package")
+		if !valid do continue
+		testing.expect(t, !spirv_uses_descriptor_heap(buffer_spv), "descriptor_buffer variant must not use SPV_EXT_descriptor_heap")
+		if shader_idx == 0 || shader_idx == 3 {
+			testing.expect(t, spirv_uses_descriptor_heap(heap_spv), "compute/fragment heap variant must use SPV_EXT_descriptor_heap")
 		}
+		variants := [2][]byte{heap_spv, buffer_spv}
+		for spv_bytes in variants {
+			words := slice.reinterpret([]u32, spv_bytes)
+			testing.expect(t, len(words) >= 5 && words[0] == SPV_MAGIC, "valid SPIR-V header")
+			psb_cap_count := 0
+			int64_cap_count := 0
+			psb_ptr_count := 0
+			fwd_ptr_count := 0
+			ptr_access_chain_count := 0
+			ptr_array_stride_count := 0
 
-		for pos := 5; pos < len(words); {
-			w0 := words[pos]
-			wc := int(w0 >> 16)
-			op := u16(w0 & 0xFFFF)
-			if wc == 0 || pos + wc > len(words) do break
-			if op == SPV_OP_DECORATE && wc >= 3 && words[pos + 2] == SPV_DECORATION_ARRAY_STRIDE {
-				target := words[pos + 1]
-				for pid in pointer_ids {
-					if pid == target {
-						ptr_array_stride_count += 1
-						break
+			pointer_ids: [dynamic]u32
+			defer delete(pointer_ids)
+			for pos := 5; pos < len(words); {
+				w0 := words[pos]
+				wc := int(w0 >> 16)
+				op := u16(w0 & 0xFFFF)
+				testing.expect(t, wc > 0 && pos + wc <= len(words), "valid SPIR-V instruction bounds")
+				if wc == 0 || pos + wc > len(words) do break
+				if op == SPV_OP_CAPABILITY && wc >= 2 {
+					if words[pos + 1] == SPV_CAP_PHYSICAL_STORAGE_BUFFER_ADDRESS do psb_cap_count += 1
+					if words[pos + 1] == SPV_CAP_INT64 do int64_cap_count += 1
+				} else if op == SPV_OP_TYPE_POINTER && wc >= 4 {
+					append(&pointer_ids, words[pos + 1])
+					if words[pos + 2] == SPV_STORAGE_CLASS_PHYSICAL_STORAGE_BUF {
+						psb_ptr_count += 1
+					}
+				} else if op == SPV_OP_TYPE_FORWARD_POINTER {
+					fwd_ptr_count += 1
+				} else if op == SPV_OP_PTR_ACCESS_CHAIN {
+					ptr_access_chain_count += 1
+				}
+				pos += wc
+			}
+
+			for pos := 5; pos < len(words); {
+				w0 := words[pos]
+				wc := int(w0 >> 16)
+				op := u16(w0 & 0xFFFF)
+				if wc == 0 || pos + wc > len(words) do break
+				if op == SPV_OP_DECORATE && wc >= 3 && words[pos + 2] == SPV_DECORATION_ARRAY_STRIDE {
+					target := words[pos + 1]
+					for pid in pointer_ids {
+						if pid == target {
+							ptr_array_stride_count += 1
+							break
+						}
 					}
 				}
+				pos += wc
 			}
-			pos += wc
-		}
 
-		testing.expect_value(t, psb_cap_count, 1)
-		testing.expect_value(t, int64_cap_count, 1)
-		testing.expect(t, psb_ptr_count > 0, "BDA shader should declare PhysicalStorageBuffer pointers")
-		testing.expect_value(t, fwd_ptr_count, 0)
-		testing.expect_value(t, ptr_access_chain_count, 0)
-		testing.expect_value(t, ptr_array_stride_count, 0)
+			testing.expect_value(t, psb_cap_count, 1)
+			testing.expect_value(t, int64_cap_count, 1)
+			testing.expect(t, psb_ptr_count > 0, "BDA shader should declare PhysicalStorageBuffer pointers")
+			testing.expect_value(t, fwd_ptr_count, 0)
+			testing.expect_value(t, ptr_access_chain_count, 0)
+			testing.expect_value(t, ptr_array_stride_count, 0)
+		}
 	}
 }
 
@@ -1090,7 +1110,7 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 	storage_tex, st_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
 		format = .Rgba8_Unorm,
-		usage  = {.Storage, .Transfer_Source},
+		usage  = {.Storage, .Sampled, .Transfer_Source},
 	})
 	if !expect_ok(t, st_err, "create storage_tex") do return
 	defer destroy_texture(storage_tex)
@@ -1115,12 +1135,14 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 	if !expect_ok(t, view_err, "create_render_view") do return
 	defer destroy_render_view(color_view)
 
-	// Write .Storage AND .Sampled at the EXACT same index 0 — binding 1 must NOT be invalidated.
-	tex_desc_heap, tdh_err := create_texture_descriptor_heap(device, 8, 4)
+	// Unified texture descriptor namespace: verify overwrite (.Storage -> .Sampled at slot 0) and distinct slots.
+	tex_desc_heap, tdh_err := create_texture_descriptor_heap(device, 8)
 	if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
 	defer destroy_texture_descriptor_heap(tex_desc_heap)
 	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, storage_tex, .Storage), "write storage 0") do return
-	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, sampled_tex, .Sampled), "write sampled 0") do return
+	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 0, sampled_tex, .Sampled), "overwrite slot 0 with sampled") do return
+	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 1, storage_tex, .Storage), "write storage 1") do return
+	if !expect_ok(t, write_texture_descriptor(tex_desc_heap, 2, storage_tex, .Sampled), "write storage sampled 2") do return
 
 	// Anisotropic sampler clamped to device maxSamplerAnisotropy.
 	smp_desc_heap, sdh_err := create_sampler_descriptor_heap(device, 4)
@@ -1155,15 +1177,15 @@ test_audit_compliance_and_concurrency :: proc(t: ^testing.T) {
 	compute_root.cpu^ = {
 		values       = values.ptr,
 		count        = PIXEL_COUNT,
-		storage_slot = 0, // Same index 0 as sampled_slot!
+		storage_slot = 1,
 		width        = TEX_W,
 		height       = TEX_H,
 	}
 	gfx_root := test_alloc_ptr(&data_cursor, Test_Graphics_Root)
 	gfx_root.cpu^ = {
 		vertices     = verts.ptr,
-		sampled_slot = 0, // Binding 0 [0]
-		storage_slot = 0, // Binding 1 [0] — must still be alive!
+		sampled_slot = 0,
+		storage_slot = 2,
 		sampler_slot = 0,
 	}
 
@@ -1446,7 +1468,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	storage_tex, st_err := test_place_texture(&tex_cursor, {
 		extent = {TEX_W, TEX_H, 1},
 		format = .Rgba8_Unorm,
-		usage  = {.Storage},
+		usage  = {.Storage, .Sampled},
 	})
 	if !expect_ok(t, st_err, "create storage_tex") do return
 	defer destroy_texture(storage_tex)
@@ -1495,11 +1517,12 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	if !expect_ok(t, v2_err, "create_render_view (zero)") do return
 	defer destroy_render_view(view_zero)
 
-	tdh, tdh_err := create_texture_descriptor_heap(device, 4, 4)
+	tdh, tdh_err := create_texture_descriptor_heap(device, 4)
 	if !expect_ok(t, tdh_err, "create_texture_descriptor_heap") do return
 	defer destroy_texture_descriptor_heap(tdh)
 	if !expect_ok(t, write_texture_descriptor(tdh, 0, sampled_tex, .Sampled), "write sampled 0") do return
-	if !expect_ok(t, write_texture_descriptor(tdh, 0, storage_tex, .Storage), "write storage 0") do return
+	if !expect_ok(t, write_texture_descriptor(tdh, 1, storage_tex, .Storage), "write storage 1") do return
+	if !expect_ok(t, write_texture_descriptor(tdh, 2, storage_tex, .Sampled), "write storage sampled 2") do return
 
 	sdh, sdh_err := create_sampler_descriptor_heap(device, 2)
 	if !expect_ok(t, sdh_err, "create_sampler_descriptor_heap") do return
@@ -1527,7 +1550,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	compute_root.cpu^ = {
 		values       = values.ptr,
 		count        = PIXEL_COUNT,
-		storage_slot = 0,
+		storage_slot = 1,
 		width        = TEX_W,
 		height       = TEX_H,
 	}
@@ -1535,7 +1558,7 @@ test_rasterization_options_and_indirect_count :: proc(t: ^testing.T) {
 	gfx_root.cpu^ = {
 		vertices     = verts.ptr,
 		sampled_slot = 0,
-		storage_slot = 0,
+		storage_slot = 2,
 		sampler_slot = 0,
 	}
 
@@ -3119,4 +3142,228 @@ test_upload_queue_compute_and_multi_queue :: proc(t: ^testing.T) {
 			upload_queue_destroy(&ring)
 		}
 	}
+}
+
+@(test)
+test_descriptor_heap_copy_and_shader_package :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	tracked_alloc := mem.tracking_allocator(&track)
+
+	{
+		device, err := create_device(allocator = tracked_alloc)
+		if !expect_ok(t, err, "create_device") do return
+		defer destroy_device(device)
+
+		// 1. Validate shader package error handling (invalid header, heap-only vs fallback mismatch).
+		bad_pkg := [4]u32{SHADER_PACKAGE_MAGIC, 99, 20, 0}
+		_, bad_err := resolve_shader_code(device, slice.to_bytes(bad_pkg[:]))
+		_, is_bad_unsup := bad_err.(Unsupported_Error)
+		testing.expect(t, is_bad_unsup, "corrupt WVKS package must return Unsupported_Error")
+
+		heap_spv, buffer_spv, is_pkg, valid := unpack_shader_package(slice.to_bytes(TEST_SHADER_FS_SPV_WORDS))
+		testing.expect(t, is_pkg && valid && len(heap_spv) > 0 && len(buffer_spv) > 0, "valid TEST_SHADER_FS package")
+
+		// Build a 4-byte aligned heap-only WVKS package and verify fallback rejects it while native accepts it.
+		heap_only_words := make([]u32, 4 + len(heap_spv) / size_of(u32), context.temp_allocator)
+		defer delete(heap_only_words, context.temp_allocator)
+		heap_only_words[0] = SHADER_PACKAGE_MAGIC
+		heap_only_words[1] = SHADER_PACKAGE_VERSION
+		heap_only_words[2] = u32(len(heap_spv))
+		heap_only_words[3] = 0
+		mem.copy(&heap_only_words[4], raw_data(heap_spv), len(heap_spv))
+		heap_only_pkg := slice.to_bytes(heap_only_words)
+
+		_, ho_err := resolve_shader_code(device, heap_only_pkg)
+		if device.descriptor_heap {
+			testing.expect(t, ho_err == nil, "native descriptor_heap should accept heap-only WVKS package")
+		} else {
+			_, is_ho_unsup := ho_err.(Unsupported_Error)
+			testing.expect(t, is_ho_unsup, "descriptor_buffer fallback must reject heap-only WVKS package")
+			_, raw_heap_err := resolve_shader_code(device, heap_spv)
+			_, is_raw_unsup := raw_heap_err.(Unsupported_Error)
+			testing.expect(t, is_raw_unsup, "descriptor_buffer fallback must reject raw descriptor-heap SPIR-V")
+		}
+
+		// 2. Exercise copy_texture_descriptors & copy_sampler_descriptors (cross-heap + overlapping intra-heap).
+		compute_pso, cpso_err := create_compute_pso(device, {
+			code        = slice.to_bytes(TEST_SHADER_CS_SPV_WORDS),
+			entry_point = "computeMain",
+		})
+		if !expect_ok(t, cpso_err, "create_compute_pso") do return
+		defer destroy_pso(compute_pso)
+
+		graphics_pso, gpso_err := create_graphics_pso(device, {
+			vertex        = {code = slice.to_bytes(TEST_SHADER_VS_SPV_WORDS), entry_point = "vertexMain"},
+			fragment      = {code = slice.to_bytes(TEST_SHADER_FS_SPV_WORDS), entry_point = "fragmentMain"},
+			color_targets = {{format = .Rgba8_Unorm}},
+			rasterization = {cull = .None},
+		})
+		if !expect_ok(t, gpso_err, "create_graphics_pso") do return
+		defer destroy_pso(graphics_pso)
+
+		data_heap, dh_err := create_gpu_heap(device, 64 * 1024, .Cpu_Visible)
+		if !expect_ok(t, dh_err, "create_gpu_heap (data)") do return
+		defer destroy_gpu_heap(data_heap)
+
+		rb_heap, rb_err := create_gpu_heap(device, 64 * 1024, .Readback)
+		if !expect_ok(t, rb_err, "create_gpu_heap (readback)") do return
+		defer destroy_gpu_heap(rb_heap)
+
+		tex_heap, th_err := create_texture_heap(device, 8 * 1024 * 1024)
+		if !expect_ok(t, th_err, "create_texture_heap") do return
+		defer destroy_texture_heap(tex_heap)
+
+		TEX_W :: 4
+		TEX_H :: 4
+		PIXEL_COUNT :: TEX_W * TEX_H
+
+		tex_cursor := Test_Texture_Cursor{device = device, heap = tex_heap}
+		storage_tex, st_err := test_place_texture(&tex_cursor, {
+			extent = {TEX_W, TEX_H, 1},
+			format = .Rgba8_Unorm,
+			usage  = {.Storage, .Sampled, .Transfer_Source},
+		})
+		if !expect_ok(t, st_err, "create storage_tex") do return
+		defer destroy_texture(storage_tex)
+
+		sampled_tex, smp_err := test_place_texture(&tex_cursor, {
+			extent = {TEX_W, TEX_H, 1},
+			format = .Rgba8_Unorm,
+			usage  = {.Sampled, .Transfer_Destination},
+		})
+		if !expect_ok(t, smp_err, "create sampled_tex") do return
+		defer destroy_texture(sampled_tex)
+
+		color_tex, col_err := test_place_texture(&tex_cursor, {
+			extent = {TEX_W, TEX_H, 1},
+			format = .Rgba8_Unorm,
+			usage  = {.Color_Attachment, .Transfer_Source},
+		})
+		if !expect_ok(t, col_err, "create color_tex") do return
+		defer destroy_texture(color_tex)
+
+		color_view, view_err := create_render_view(color_tex)
+		if !expect_ok(t, view_err, "create_render_view") do return
+		defer destroy_render_view(color_view)
+
+		src_tex_heap, sth_err := create_texture_descriptor_heap(device, 8)
+		if !expect_ok(t, sth_err, "create src texture descriptor heap") do return
+		dst_tex_heap, dth_err := create_texture_descriptor_heap(device, 12)
+		if !expect_ok(t, dth_err, "create dst texture descriptor heap") do return
+		defer destroy_texture_descriptor_heap(dst_tex_heap)
+
+		src_smp_heap, ssh_err := create_sampler_descriptor_heap(device, 4)
+		if !expect_ok(t, ssh_err, "create src sampler descriptor heap") do return
+		dst_smp_heap, dsh_err := create_sampler_descriptor_heap(device, 6)
+		if !expect_ok(t, dsh_err, "create dst sampler descriptor heap") do return
+		defer destroy_sampler_descriptor_heap(dst_smp_heap)
+
+		// Populate source heaps: [0]=storage(.Storage), [1]=sampled(.Sampled), [2]=storage(.Sampled).
+		if !expect_ok(t, write_texture_descriptor(src_tex_heap, 0, storage_tex, .Storage), "write src tex 0") do return
+		if !expect_ok(t, write_texture_descriptor(src_tex_heap, 1, sampled_tex, .Sampled), "write src tex 1") do return
+		if !expect_ok(t, write_texture_descriptor(src_tex_heap, 2, storage_tex, .Sampled), "write src tex 2") do return
+		if !expect_ok(t, write_sampler_descriptor(src_smp_heap, 0, {
+			min_filter = .Nearest,
+			mag_filter = .Nearest,
+			address_u  = .Clamp_To_Edge,
+			address_v  = .Clamp_To_Edge,
+		}), "write src smp 0") { return }
+
+		// Copy to destination heaps at offset 3 and 2, then destroy source heaps immediately (tests refcounting!).
+		copy_texture_descriptors(src_tex_heap, 0, dst_tex_heap, 3, 3)
+		copy_sampler_descriptors(src_smp_heap, 0, dst_smp_heap, 2, 1)
+		destroy_texture_descriptor_heap(src_tex_heap)
+		destroy_sampler_descriptor_heap(src_smp_heap)
+
+		// Overlapping intra-heap shifts (forward then backward): final live slots at [4]=storage, [5]=sampled, [6]=storage_sampled, smp=[3].
+		copy_texture_descriptors(dst_tex_heap, 3, dst_tex_heap, 5, 3) // [3..5] -> [5..7] (overlap!)
+		copy_texture_descriptors(dst_tex_heap, 5, dst_tex_heap, 4, 3) // [5..7] -> [4..6] (overlap!)
+		copy_sampler_descriptors(dst_smp_heap, 2, dst_smp_heap, 3, 1)
+
+		data_cursor := Test_Linear_Cursor{mem = data_heap.range}
+		values := test_alloc_slice(&data_cursor, u32, PIXEL_COUNT)
+		upload_pixels := test_alloc_slice(&data_cursor, [4]u8, PIXEL_COUNT)
+		for i in 0 ..< PIXEL_COUNT {
+			values.cpu[i] = u32(i)
+			upload_pixels.cpu[i] = {128, 64, 0, 255}
+		}
+		verts := test_alloc_slice(&data_cursor, Test_Vertex, 3)
+		copy(verts.cpu, []Test_Vertex{
+			{position = {-1.0, -1.0, 0.0, 1.0}, uv = {0.0, 0.0}},
+			{position = { 3.0, -1.0, 0.0, 1.0}, uv = {2.0, 0.0}},
+			{position = {-1.0,  3.0, 0.0, 1.0}, uv = {0.0, 2.0}},
+		})
+		compute_root := test_alloc_ptr(&data_cursor, Test_Compute_Root)
+		compute_root.cpu^ = {
+			values       = values.ptr,
+			count        = PIXEL_COUNT,
+			storage_slot = 4,
+			width        = TEX_W,
+			height       = TEX_H,
+		}
+		gfx_root := test_alloc_ptr(&data_cursor, Test_Graphics_Root)
+		gfx_root.cpu^ = {
+			vertices     = verts.ptr,
+			sampled_slot = 5,
+			storage_slot = 6,
+			sampler_slot = 3,
+		}
+		rb_cursor := Test_Linear_Cursor{mem = rb_heap.range}
+		rb_pixels := test_alloc_slice(&rb_cursor, [4]u8, PIXEL_COUNT)
+
+		pool, pool_err := create_command_pool(device, .Main, allocator = tracked_alloc)
+		if !expect_ok(t, pool_err, "create_command_pool") do return
+		defer destroy_command_pool(pool)
+		timeline, tl_err := create_timeline_semaphore(device)
+		if !expect_ok(t, tl_err, "create_timeline_semaphore") do return
+		defer destroy_timeline_semaphore(timeline)
+
+		cmd, cmd_err := begin_commands(pool)
+		if !expect_ok(t, cmd_err, "begin_commands") do return
+		initialize_texture(cmd, storage_tex)
+		initialize_texture(cmd, sampled_tex)
+		initialize_texture(cmd, color_tex)
+		copy_memory_to_texture(cmd, upload_pixels, sampled_tex)
+		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Compute, .Fragment}, {.Shader_Read, .Descriptor_Read})
+
+		set_texture_descriptor_heap(cmd, dst_tex_heap)
+		set_sampler_descriptor_heap(cmd, dst_smp_heap)
+		bind_pso(cmd, compute_pso)
+		dispatch(cmd, compute_root, {1, 1, 1})
+
+		barrier(cmd, {.Compute}, {.Shader_Write}, {.Fragment}, {.Shader_Read})
+		begin_render_pass(cmd, {
+			colors = {{
+				render_view = color_view,
+				load        = .Clear,
+				store       = .Store,
+				clear       = {0.0, 0.0, 0.0, 1.0},
+			}},
+		})
+		bind_pso(cmd, graphics_pso)
+		draw(cmd, gfx_root, 3)
+		end_render_pass(cmd)
+
+		barrier(cmd, {.Color_Output}, {.Color_Write}, {.Transfer}, {.Transfer_Read})
+		copy_texture_to_memory(cmd, color_tex, rb_pixels)
+		barrier(cmd, {.Transfer}, {.Transfer_Write}, {.Host}, {.Host_Read})
+		if !expect_ok(t, end_commands(cmd), "end_commands") do return
+
+		pt := Timeline_Point{semaphore = timeline, value = 1}
+		if !expect_ok(t, submit(device, {commands = {cmd}, completion = pt}, .Main), "submit") do return
+		if !expect_ok(t, wait_timeline(pt), "wait_timeline") do return
+
+		for i in 0 ..< PIXEL_COUNT {
+			px := rb_pixels.cpu[i]
+			testing.expect(t, px.r >= 190 && px.r <= 194, fmt.tprintf("copied descriptor pixel %d R=%d expected ~192", i, px.r))
+			testing.expect(t, px.g >= 190 && px.g <= 194, fmt.tprintf("copied descriptor pixel %d G=%d expected ~192", i, px.g))
+			testing.expect(t, px.b >= 189 && px.b <= 193, fmt.tprintf("copied descriptor pixel %d B=%d expected ~191", i, px.b))
+			testing.expect_value(t, px.a, u8(255))
+		}
+	}
+
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }

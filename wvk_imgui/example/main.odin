@@ -232,7 +232,7 @@ main :: proc() {
 	defer gpu.destroy_pso(cube_pso)
 
 	// Descripteurs du cube (independants de ceux de wvk_imgui)
-	tex_desc_heap, tdh_err := gpu.create_texture_descriptor_heap(device, 8, 1)
+	tex_desc_heap, tdh_err := gpu.create_texture_descriptor_heap(device, 8)
 	if check_err(tdh_err, "create_texture_descriptor_heap") do return
 	defer gpu.destroy_texture_descriptor_heap(tex_desc_heap)
 

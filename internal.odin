@@ -26,8 +26,10 @@ GPU_ALLOCATION_ALIGNMENT         :: 16
 MAX_SURFACE_FORMATS              :: 256 // Wayland HDR/color-management can expose > 128 format/colorSpace pairs.
 MAX_SURFACE_PRESENT_MODES        :: 16
 FORMAT_COUNT                     :: len(Format)
-MAX_BINDLESS_TEXTURE_DESCRIPTORS :: 4096
-MAX_BINDLESS_SAMPLER_DESCRIPTORS :: 2048
+MAX_DESCRIPTOR_HEAP_SLOTS        :: 1 << 20
+SHADER_PACKAGE_MAGIC             :: u32(0x534B5657) // "WVKS"
+SHADER_PACKAGE_VERSION           :: u32(1)
+SPIRV_MAGIC                      :: u32(0x07230203)
 WVK_SHADER_STAGES                :: vk.ShaderStageFlags_ALL_GRAPHICS + {.COMPUTE}
 
 when ODIN_PLATFORM_SUBTARGET == .Android {
@@ -44,6 +46,7 @@ FORBIDDEN_MEMORY_PROPERTIES      :: vk.MemoryPropertyFlags{.LAZILY_ALLOCATED, .P
 
 // Optional compile-time feature override flags (useful for simulating mobile / restricted GPUs on PC).
 WVK_MINIMAL_PROFILE                     :: #config(WVK_MINIMAL_PROFILE, false)
+WVK_DISABLE_DESCRIPTOR_HEAP             :: #config(WVK_DISABLE_DESCRIPTOR_HEAP, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_DEVICE_ADDRESS_COMMANDS     :: #config(WVK_DISABLE_DEVICE_ADDRESS_COMMANDS, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS       :: #config(WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_STORAGE_READ_WITHOUT_FORMAT :: #config(WVK_DISABLE_STORAGE_READ_WITHOUT_FORMAT, WVK_MINIMAL_PROFILE)
@@ -135,6 +138,17 @@ Texture_Compression :: enum u8 {
 	Bc,
 }
 
+Descriptor_Heap_Kind :: enum u8 {
+	Texture,
+	Sampler,
+}
+
+Descriptor_Object :: struct {
+	view:       vk.ImageView,
+	sampler:    vk.Sampler,
+	references: u32,
+}
+
 Backing_Buffer :: struct {
 	buffer:  vk.Buffer,
 	memory:  vk.DeviceMemory,
@@ -170,6 +184,7 @@ Physical_Queue :: struct {
 	mutex:                sync.Mutex,
 	queue:                vk.Queue,
 	family_index:         u32,
+	flags:                vk.QueueFlags,
 	timestamps:           bool,
 	command_submit_infos: [dynamic]vk.CommandBufferSubmitInfo,
 	wait_submit_infos:    [dynamic]vk.SemaphoreSubmitInfo,
@@ -215,6 +230,10 @@ Queried_Features :: struct {
 	vulkan11:              vk.PhysicalDeviceVulkan11Features,
 	vulkan12:              vk.PhysicalDeviceVulkan12Features,
 	vulkan13:              vk.PhysicalDeviceVulkan13Features,
+	maintenance5:          vk.PhysicalDeviceMaintenance5Features,
+	descriptor_heap:       vk.PhysicalDeviceDescriptorHeapFeaturesEXT,
+	untyped_pointers:      vk.PhysicalDeviceShaderUntypedPointersFeaturesKHR,
+	descriptor_buffer:     vk.PhysicalDeviceDescriptorBufferFeaturesEXT,
 	address_commands:      vk.PhysicalDeviceDeviceAddressCommandsFeaturesKHR,
 	unified_image_layouts: vk.PhysicalDeviceUnifiedImageLayoutsFeaturesKHR,
 	swapchain_maintenance: vk.PhysicalDeviceSwapchainMaintenance1FeaturesKHR,
@@ -223,12 +242,18 @@ Queried_Features :: struct {
 Candidate :: struct {
 	physical_device:                    vk.PhysicalDevice,
 	queue_families:                     [QUEUE_TYPE_COUNT]u32,
+	queue_flags:                        [QUEUE_TYPE_COUNT]vk.QueueFlags,
 	queue_present:                      [QUEUE_TYPE_COUNT]bool,
 	timestamps:                         [QUEUE_TYPE_COUNT]bool,
 	copy_texture_granularity:           [3]u32,
 	properties:                         vk.PhysicalDeviceProperties,
 	memory_properties:                  vk.PhysicalDeviceMemoryProperties,
 	vulkan12_properties:                vk.PhysicalDeviceVulkan12Properties,
+	heap_properties:                    vk.PhysicalDeviceDescriptorHeapPropertiesEXT,
+	descriptor_properties:              vk.PhysicalDeviceDescriptorBufferPropertiesEXT,
+	descriptor_heap:                    bool,
+	maintenance5:                       bool,
+	needs_maintenance5_ext:             bool,
 	address_commands:                   bool,
 	unified_image_layouts:              bool,
 	image_cube_array:                   bool,
@@ -238,6 +263,7 @@ Candidate :: struct {
 	storage_input_output16:             bool,
 	storage_push_constant16:            bool,
 	storage_read_without_format:        bool,
+	storage_write_without_format:       bool,
 	vertex_pipeline_stores_and_atomics: bool,
 	shader_demote_to_helper_invocation: bool,
 	draw_indirect_count:                bool,
@@ -561,7 +587,7 @@ to_vk_stage :: proc "contextless" (stages: Stage) -> vk.PipelineStageFlags2 {
 	return result
 }
 
-to_vk_access :: proc "contextless" (accesses: Access) -> vk.AccessFlags2 {
+to_vk_access :: proc "contextless" (accesses: Access, descriptor_heap := false) -> vk.AccessFlags2 {
 	result: vk.AccessFlags2
 	if .Transfer_Read in accesses       do result += {.TRANSFER_READ}
 	if .Transfer_Write in accesses      do result += {.TRANSFER_WRITE}
@@ -575,7 +601,9 @@ to_vk_access :: proc "contextless" (accesses: Access) -> vk.AccessFlags2 {
 	if .Index_Read in accesses          do result += {.INDEX_READ}
 	if .Host_Read in accesses           do result += {.HOST_READ}
 	if .Host_Write in accesses          do result += {.HOST_WRITE}
-	if .Descriptor_Read in accesses     do result += {.SHADER_SAMPLED_READ, .SHADER_STORAGE_READ}
+	if .Descriptor_Read in accesses {
+		result += {.SAMPLER_HEAP_READ_EXT, .RESOURCE_HEAP_READ_EXT} if descriptor_heap else {.DESCRIPTOR_BUFFER_READ_EXT}
+	}
 	return result
 }
 
@@ -777,8 +805,124 @@ supports_gpu_heap_memory :: proc(d: ^Device) -> bool {
 	if _, ok := device_find_memory_type(d, ordinary.memoryTypeBits, CPU_VISIBLE_REQUIRED_PROPERTIES, CPU_VISIBLE_PREFERRED_PROPERTIES, ordinary.size); !ok {
 		return false
 	}
-	_, ok := device_find_memory_type(d, ordinary.memoryTypeBits, {.DEVICE_LOCAL}, {}, ordinary.size, {.HOST_VISIBLE})
-	return ok
+	if _, ok := device_find_memory_type(d, ordinary.memoryTypeBits, {.DEVICE_LOCAL}, {}, ordinary.size, {.HOST_VISIBLE}); !ok {
+		return false
+	}
+	if d.descriptor_heap {
+		descriptor := buffer_memory_requirements(d, UNIVERSAL_BUFFER_USAGE + {.DESCRIPTOR_HEAP_EXT})
+		_, ok := device_find_memory_type(d, descriptor.memoryTypeBits, CPU_VISIBLE_REQUIRED_PROPERTIES, CPU_VISIBLE_PREFERRED_PROPERTIES, descriptor.size)
+		return ok
+	}
+	for usage in ([2]vk.BufferUsageFlags{
+		{.SHADER_DEVICE_ADDRESS, .RESOURCE_DESCRIPTOR_BUFFER_EXT},
+		{.SHADER_DEVICE_ADDRESS, .SAMPLER_DESCRIPTOR_BUFFER_EXT},
+	}) {
+		descriptor := buffer_memory_requirements(d, usage)
+		if _, ok := device_find_memory_type(d, descriptor.memoryTypeBits, CPU_VISIBLE_REQUIRED_PROPERTIES, CPU_VISIBLE_PREFERRED_PROPERTIES, descriptor.size); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+device_allocate_descriptor_heap :: proc(
+	d: ^Device,
+	size: vk.DeviceSize,
+	kind: Descriptor_Heap_Kind,
+	loc := #caller_location,
+) -> (res: Gpu_Heap, err: Error) {
+	if !d.descriptor_heap {
+		usage := vk.BufferUsageFlags{.SHADER_DEVICE_ADDRESS}
+		usage += {.RESOURCE_DESCRIPTOR_BUFFER_EXT} if kind == .Texture else {.SAMPLER_DESCRIPTOR_BUFFER_EXT}
+		alignment := max(u64(d.descriptor_properties.descriptorBufferOffsetAlignment), GPU_ALLOCATION_ALIGNMENT)
+		backing_size := vk.DeviceSize(u64(size) + (alignment - 1))
+
+		owner := new(Gpu_Heap_Owner, d.allocator, loc) or_return
+		owner.state = d
+		backing, buf_err := device_create_backing_buffer(
+			d,
+			backing_size,
+			usage,
+			CPU_VISIBLE_REQUIRED_PROPERTIES,
+			CPU_VISIBLE_PREFERRED_PROPERTIES,
+			{},
+			loc,
+		)
+		if buf_err != nil {
+			free(owner, d.allocator, loc)
+			return {}, buf_err
+		}
+		owner.backing = backing
+		gpu_address := align_up(u64(backing.address), alignment, loc)
+		offset := gpu_address - u64(backing.address)
+		return Gpu_Heap{
+			range = {
+				cpu = rawptr(uintptr(backing.mapped) + uintptr(offset)),
+				gpu = {
+					ptr  = rawptr(uintptr(gpu_address)),
+					size = u64(size),
+				},
+			},
+			owner = owner,
+		}, nil
+	}
+
+	resource_alignment := max(u64(d.heap_properties.imageDescriptorAlignment), u64(d.heap_properties.bufferDescriptorAlignment))
+	reserved_alignment := resource_alignment if kind == .Texture else u64(d.heap_properties.samplerDescriptorAlignment)
+	heap_alignment := u64(d.heap_properties.resourceHeapAlignment) if kind == .Texture else u64(d.heap_properties.samplerHeapAlignment)
+	reserved_size := u64(d.heap_properties.minResourceHeapReservedRange) if kind == .Texture else u64(d.heap_properties.minSamplerHeapReservedRange)
+
+	reserved_offset := align_up(u64(size), max(reserved_alignment, 1), loc)
+	bind_size := reserved_offset + reserved_size
+	alloc_alignment := max(heap_alignment, GPU_ALLOCATION_ALIGNMENT)
+	backing_size := vk.DeviceSize(bind_size + (alloc_alignment - 1))
+
+	owner := new(Gpu_Heap_Owner, d.allocator, loc) or_return
+	owner.state = d
+	backing, buf_err := device_create_backing_buffer(
+		d,
+		backing_size,
+		UNIVERSAL_BUFFER_USAGE + {.DESCRIPTOR_HEAP_EXT},
+		CPU_VISIBLE_REQUIRED_PROPERTIES,
+		CPU_VISIBLE_PREFERRED_PROPERTIES,
+		{},
+		loc,
+	)
+	if buf_err != nil {
+		free(owner, d.allocator, loc)
+		return {}, buf_err
+	}
+	owner.backing = backing
+	gpu_address := align_up(u64(backing.address), alloc_alignment, loc)
+	offset := gpu_address - u64(backing.address)
+	return Gpu_Heap{
+		range = {
+			cpu = rawptr(uintptr(backing.mapped) + uintptr(offset)),
+			gpu = {
+				ptr  = rawptr(uintptr(gpu_address)),
+				size = u64(size),
+			},
+		},
+		owner = owner,
+	}, nil
+}
+
+make_heap_bind_info :: proc "contextless" (
+	heap: Gpu_Ptr,
+	reserved_alignment: u64,
+	reserved_size: u64,
+	loc := #caller_location,
+) -> vk.BindHeapInfoEXT {
+	reserved_offset := align_up(heap.size, max(reserved_alignment, 1), loc)
+	return vk.BindHeapInfoEXT{
+		sType = .BIND_HEAP_INFO_EXT,
+		heapRange = {
+			address = vk.DeviceAddress(uintptr(heap.ptr)),
+			size    = vk.DeviceSize(reserved_offset + reserved_size),
+		},
+		reservedRangeOffset = vk.DeviceSize(reserved_offset),
+		reservedRangeSize   = vk.DeviceSize(reserved_size),
+	}
 }
 
 fits_image_format_properties :: proc "contextless" (image_info: ^vk.ImageCreateInfo, properties: ^vk.ImageFormatProperties) -> bool {
@@ -1157,6 +1301,9 @@ enumerate_physical_devices :: proc(
 
 init_queried_features :: proc "contextless" (
 	f: ^Queried_Features,
+	include_maintenance5: bool,
+	include_descriptor_heap: bool,
+	include_descriptor_buffer: bool,
 	include_address_commands: bool,
 	include_unified_image_layouts: bool,
 	include_swapchain_maintenance: bool,
@@ -1166,6 +1313,10 @@ init_queried_features :: proc "contextless" (
 	f.vulkan11.sType              = .PHYSICAL_DEVICE_VULKAN_1_1_FEATURES
 	f.vulkan12.sType              = .PHYSICAL_DEVICE_VULKAN_1_2_FEATURES
 	f.vulkan13.sType              = .PHYSICAL_DEVICE_VULKAN_1_3_FEATURES
+	f.maintenance5.sType          = .PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES
+	f.descriptor_heap.sType       = .PHYSICAL_DEVICE_DESCRIPTOR_HEAP_FEATURES_EXT
+	f.untyped_pointers.sType      = .PHYSICAL_DEVICE_SHADER_UNTYPED_POINTERS_FEATURES_KHR
+	f.descriptor_buffer.sType     = .PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT
 	f.address_commands.sType      = .PHYSICAL_DEVICE_DEVICE_ADDRESS_COMMANDS_FEATURES_KHR
 	f.unified_image_layouts.sType = .PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR
 	f.swapchain_maintenance.sType = .PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR
@@ -1175,6 +1326,19 @@ init_queried_features :: proc "contextless" (
 	f.vulkan12.pNext = &f.vulkan13
 
 	tail := &f.vulkan13.pNext
+	if include_maintenance5 {
+		tail^ = &f.maintenance5
+		tail = &f.maintenance5.pNext
+	}
+	if include_descriptor_heap {
+		tail^ = &f.descriptor_heap
+		f.descriptor_heap.pNext = &f.untyped_pointers
+		tail = &f.untyped_pointers.pNext
+	}
+	if include_descriptor_buffer {
+		tail^ = &f.descriptor_buffer
+		tail = &f.descriptor_buffer.pNext
+	}
 	if include_address_commands {
 		tail^ = &f.address_commands
 		tail = &f.address_commands.pNext
@@ -1192,6 +1356,7 @@ init_queried_features :: proc "contextless" (
 inspect_candidate :: proc(
 	physical_device: vk.PhysicalDevice,
 	surface: vk.SurfaceKHR,
+	loader_version: u32,
 	khr_surface_maintenance1: bool,
 	ext_surface_maintenance1: bool,
 	desc: Device_Desc,
@@ -1204,6 +1369,10 @@ inspect_candidate :: proc(
 	ext_slice := extensions[:extension_count]
 	address_commands_extension := has_extension_name(ext_slice, vk.KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME)
 	unified_image_layouts_extension := has_extension_name(ext_slice, vk.KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME)
+	maintenance5_extension := has_extension_name(ext_slice, vk.KHR_MAINTENANCE_5_EXTENSION_NAME)
+	heap_extension := !WVK_DISABLE_DESCRIPTOR_HEAP && has_extension_name(ext_slice, vk.EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)
+	untyped_extension := has_extension_name(ext_slice, vk.KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME)
+	buffer_extension := has_extension_name(ext_slice, vk.EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
 
 	if surface != 0 && !has_extension_name(ext_slice, vk.KHR_SWAPCHAIN_EXTENSION_NAME) {
 		output.missing_extension = string(vk.KHR_SWAPCHAIN_EXTENSION_NAME)
@@ -1217,21 +1386,43 @@ inspect_candidate :: proc(
 		physical_device          = physical_device,
 		copy_texture_granularity = {1, 1, 1},
 		vulkan12_properties      = {sType = .PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES},
+		heap_properties          = {sType = .PHYSICAL_DEVICE_DESCRIPTOR_HEAP_PROPERTIES_EXT},
+		descriptor_properties    = {sType = .PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT},
 	}
 	properties2 := vk.PhysicalDeviceProperties2 {
 		sType = .PHYSICAL_DEVICE_PROPERTIES_2,
 		pNext = &result.vulkan12_properties,
 	}
+	prop_tail := &result.vulkan12_properties.pNext
+	if heap_extension {
+		prop_tail^ = &result.heap_properties
+		prop_tail = &result.heap_properties.pNext
+	}
+	if buffer_extension {
+		prop_tail^ = &result.descriptor_properties
+		prop_tail = &result.descriptor_properties.pNext
+	}
 	vk.GetPhysicalDeviceProperties2(physical_device, &properties2)
 	result.properties = properties2.properties
 	result.vulkan12_properties.pNext = nil
+	result.heap_properties.pNext = nil
+	result.descriptor_properties.pNext = nil
+
 	if result.properties.apiVersion < vk.API_VERSION_1_3 {
 		output.rejection_reason = "Vulkan 1.3 or newer is required"
 		return false, nil
 	}
-	if result.properties.limits.maxPushConstantsSize < size_of(u64) ||
-	   result.properties.limits.maxBoundDescriptorSets < 2 {
-		output.rejection_reason = "insufficient push constant size or bound descriptor set limit"
+
+	has_core_maintenance5 := loader_version >= vk.API_VERSION_1_4 && result.properties.apiVersion >= vk.API_VERSION_1_4
+	has_maintenance5_support := has_core_maintenance5 || maintenance5_extension
+	can_try_native_heap := heap_extension && untyped_extension && has_maintenance5_support
+
+	if !can_try_native_heap && !buffer_extension {
+		if WVK_DISABLE_DESCRIPTOR_HEAP {
+			output.missing_extension = string(vk.EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
+		} else {
+			output.missing_extension = "VK_EXT_descriptor_heap (+ VK_KHR_shader_untyped_pointers + maintenance5) or VK_EXT_descriptor_buffer"
+		}
 		return false, nil
 	}
 
@@ -1251,8 +1442,44 @@ inspect_candidate :: proc(
 	}
 
 	features: Queried_Features
-	init_queried_features(&features, address_commands_extension, unified_image_layouts_extension, has_swapchain_maint_ext)
+	init_queried_features(
+		&features,
+		has_maintenance5_support,
+		can_try_native_heap,
+		buffer_extension,
+		address_commands_extension,
+		unified_image_layouts_extension,
+		has_swapchain_maint_ext,
+	)
 	vk.GetPhysicalDeviceFeatures2(physical_device, &features.core)
+
+	native_heap_ok := can_try_native_heap &&
+		bool(features.descriptor_heap.descriptorHeap) &&
+		bool(features.untyped_pointers.shaderUntypedPointers) &&
+		bool(features.maintenance5.maintenance5) &&
+		bool(features.core.features.shaderStorageImageWriteWithoutFormat) &&
+		u64(result.heap_properties.maxPushDataSize) >= size_of(u64)
+
+	buffer_fallback_ok := buffer_extension &&
+		bool(features.descriptor_buffer.descriptorBuffer) &&
+		bool(features.vulkan12.descriptorIndexing) &&
+		bool(features.vulkan12.runtimeDescriptorArray) &&
+		bool(features.vulkan12.shaderSampledImageArrayNonUniformIndexing) &&
+		bool(features.vulkan12.shaderStorageImageArrayNonUniformIndexing) &&
+		bool(features.vulkan12.descriptorBindingVariableDescriptorCount) &&
+		bool(features.core.features.shaderSampledImageArrayDynamicIndexing) &&
+		bool(features.core.features.shaderStorageImageArrayDynamicIndexing) &&
+		result.properties.limits.maxPushConstantsSize >= size_of(u64) &&
+		result.properties.limits.maxBoundDescriptorSets >= 3
+
+	if !native_heap_ok && !buffer_fallback_ok {
+		if can_try_native_heap && !buffer_extension {
+			output.rejection_reason = "missing required descriptor heap features (descriptorHeap, shaderUntypedPointers, maintenance5, shaderStorageImageWriteWithoutFormat)"
+		} else {
+			output.rejection_reason = "missing required descriptor buffer features (descriptorBuffer, runtimeDescriptorArray, variableDescriptorCount, nonUniformIndexing)"
+		}
+		return false, nil
+	}
 
 	Required_Feature :: struct {
 		available: b32,
@@ -1267,21 +1494,12 @@ inspect_candidate :: proc(
 		{features.core.features.fragmentStoresAndAtomics,                        "missing required feature: fragmentStoresAndAtomics"},
 		{features.core.features.multiDrawIndirect,                               "missing required feature: multiDrawIndirect"},
 		{features.core.features.drawIndirectFirstInstance,                       "missing required feature: drawIndirectFirstInstance"},
-		{features.core.features.shaderSampledImageArrayDynamicIndexing,          "missing required feature: shaderSampledImageArrayDynamicIndexing"},
-		{features.core.features.shaderStorageImageArrayDynamicIndexing,          "missing required feature: shaderStorageImageArrayDynamicIndexing"},
 		{features.vulkan11.storageBuffer16BitAccess,                             "missing required feature: storageBuffer16BitAccess"},
 		{features.vulkan11.shaderDrawParameters,                                 "missing required feature: shaderDrawParameters"},
 		{features.vulkan12.shaderFloat16,                                        "missing required feature: shaderFloat16"},
 		{features.vulkan12.scalarBlockLayout,                                    "missing required feature: scalarBlockLayout"},
 		{features.vulkan12.bufferDeviceAddress,                                  "missing required feature: bufferDeviceAddress"},
 		{features.vulkan12.timelineSemaphore,                                    "missing required feature: timelineSemaphore"},
-		{features.vulkan12.descriptorIndexing,                                   "missing required feature: descriptorIndexing"},
-		{features.vulkan12.runtimeDescriptorArray,                               "missing required feature: runtimeDescriptorArray"},
-		{features.vulkan12.shaderSampledImageArrayNonUniformIndexing,            "missing required feature: shaderSampledImageArrayNonUniformIndexing"},
-		{features.vulkan12.shaderStorageImageArrayNonUniformIndexing,            "missing required feature: shaderStorageImageArrayNonUniformIndexing"},
-		{features.vulkan12.descriptorBindingSampledImageUpdateAfterBind,         "missing required feature: descriptorBindingSampledImageUpdateAfterBind"},
-		{features.vulkan12.descriptorBindingStorageImageUpdateAfterBind,         "missing required feature: descriptorBindingStorageImageUpdateAfterBind"},
-		{features.vulkan12.descriptorBindingPartiallyBound,                      "missing required feature: descriptorBindingPartiallyBound"},
 		{features.vulkan13.synchronization2,                                     "missing required feature: synchronization2"},
 		{features.vulkan13.dynamicRendering,                                     "missing required feature: dynamicRendering"},
 		{features.vulkan13.maintenance4,                                         "missing required feature: maintenance4"},
@@ -1293,6 +1511,9 @@ inspect_candidate :: proc(
 		}
 	}
 
+	result.descriptor_heap                    = native_heap_ok
+	result.maintenance5                       = native_heap_ok
+	result.needs_maintenance5_ext             = native_heap_ok && !has_core_maintenance5
 	result.address_commands                   = address_commands_extension && bool(features.address_commands.deviceAddressCommands)
 	result.unified_image_layouts              = unified_image_layouts_extension && bool(features.unified_image_layouts.unifiedImageLayouts)
 	result.image_cube_array                   = bool(features.core.features.imageCubeArray)
@@ -1302,6 +1523,7 @@ inspect_candidate :: proc(
 	result.storage_input_output16             = bool(features.vulkan11.storageInputOutput16)
 	result.storage_push_constant16            = bool(features.vulkan11.storagePushConstant16)
 	result.storage_read_without_format        = bool(features.core.features.shaderStorageImageReadWithoutFormat)
+	result.storage_write_without_format       = bool(features.core.features.shaderStorageImageWriteWithoutFormat)
 	result.vertex_pipeline_stores_and_atomics = bool(features.core.features.vertexPipelineStoresAndAtomics)
 	result.shader_demote_to_helper_invocation = bool(features.vulkan13.shaderDemoteToHelperInvocation)
 	result.draw_indirect_count                = bool(features.vulkan12.drawIndirectCount)
@@ -1350,6 +1572,7 @@ inspect_candidate :: proc(
 		}
 		if presentation_supported {
 			result.queue_families[type] = index
+			result.queue_flags[type] = flags
 			result.queue_present[type] = true
 			result.timestamps[type] = desc.timestamp_query_count != 0 && queues[index].timestampValidBits == 64 && bool(features.vulkan12.hostQueryReset)
 			if type == 2 {
@@ -1364,6 +1587,8 @@ inspect_candidate :: proc(
 	when WVK_DISABLE_MULTI_QUEUE {
 		result.queue_present[1] = false
 		result.queue_present[2] = false
+		result.queue_flags[1] = {}
+		result.queue_flags[2] = {}
 		result.timestamps[1] = false
 		result.timestamps[2] = false
 		result.copy_texture_granularity = {1, 1, 1}
@@ -1394,73 +1619,166 @@ add_unique_extension :: proc(list: ^[dynamic; $N]cstring, name: cstring) {
 	append(list, name)
 }
 
-create_single_binding_set_layout :: proc(
-	device: vk.Device,
-	descriptor_type: vk.DescriptorType,
-	descriptor_count: u32,
-	out_layout: ^vk.DescriptorSetLayout,
-	loc := #caller_location,
-) -> Error {
-	binding_flags := vk.DescriptorBindingFlags{.UPDATE_AFTER_BIND, .PARTIALLY_BOUND}
+create_descriptor_bindings :: proc(d: ^Device, loc := #caller_location) -> Error {
+	if d.descriptor_heap {
+		// DXC emits `ArrayStrideIdEXT = max(imageDescriptorSize, bufferDescriptorSize)` for ResourceDescriptorHeap
+		// and `samplerDescriptorSize` for SamplerDescriptorHeap.
+		d.resource_descriptor_stride = max(u64(d.heap_properties.imageDescriptorSize), u64(d.heap_properties.bufferDescriptorSize))
+		d.sampler_descriptor_stride  = u64(d.heap_properties.samplerDescriptorSize)
+		if d.resource_descriptor_stride == 0 || d.sampler_descriptor_stride == 0 {
+			return unsupported_err(.Descriptor_Limit_Exceeded, "device descriptor heap descriptor size is zero", loc)
+		}
+
+		res_reserved := u64(d.heap_properties.minResourceHeapReservedRange)
+		res_max      := u64(d.heap_properties.maxResourceHeapSize)
+		smp_reserved := u64(d.heap_properties.minSamplerHeapReservedRange)
+		smp_max      := u64(d.heap_properties.maxSamplerHeapSize)
+		if res_max <= res_reserved || smp_max <= smp_reserved {
+			return unsupported_err(.Descriptor_Limit_Exceeded, "device descriptor heap max size does not exceed reserved range", loc)
+		}
+
+		res_align := max(u64(d.heap_properties.imageDescriptorAlignment), u64(d.heap_properties.bufferDescriptorAlignment), 1)
+		smp_align := max(u64(d.heap_properties.samplerDescriptorAlignment), 1)
+
+		max_tex := min(u64(MAX_DESCRIPTOR_HEAP_SLOTS), (res_max - res_reserved) / d.resource_descriptor_stride)
+		for max_tex > 0 && align_up(max_tex * d.resource_descriptor_stride, res_align, loc) + res_reserved > res_max {
+			max_tex -= 1
+		}
+		max_smp := min(u64(MAX_DESCRIPTOR_HEAP_SLOTS), (smp_max - smp_reserved) / d.sampler_descriptor_stride)
+		for max_smp > 0 && align_up(max_smp * d.sampler_descriptor_stride, smp_align, loc) + smp_reserved > smp_max {
+			max_smp -= 1
+		}
+		if max_tex == 0 || max_smp == 0 {
+			return unsupported_err(.Descriptor_Limit_Exceeded, "device descriptor heap limits are zero", loc)
+		}
+
+		d.max_sampled_descriptors = u32(max_tex)
+		d.max_storage_descriptors = u32(max_tex)
+		d.max_sampler_descriptors = u32(max_smp)
+		return nil
+	}
+
+	limits := d.physical_properties.limits
+	props  := d.descriptor_properties
+	if props.maxDescriptorBufferBindings < 2 ||
+	   props.maxResourceDescriptorBufferBindings == 0 ||
+	   props.maxSamplerDescriptorBufferBindings == 0 ||
+	   limits.maxBoundDescriptorSets < 3 {
+		return unsupported_err(.Descriptor_Limit_Exceeded, "device descriptor buffer binding limits are insufficient", loc)
+	}
+	if props.sampledImageDescriptorSize <= 0 || props.storageImageDescriptorSize <= 0 || props.samplerDescriptorSize <= 0 {
+		return unsupported_err(.Descriptor_Limit_Exceeded, "device descriptor buffer descriptor sizes are invalid", loc)
+	}
+
+	types        := [3]vk.DescriptorType{.SAMPLED_IMAGE, .STORAGE_IMAGE, .SAMPLER}
+	set_limits   := [3]u32{limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetStorageImages, limits.maxDescriptorSetSamplers}
+	stage_limits := [3]u32{limits.maxPerStageDescriptorSampledImages, limits.maxPerStageDescriptorStorageImages, limits.maxPerStageDescriptorSamplers}
+	binding_flags := vk.DescriptorBindingFlags{.VARIABLE_DESCRIPTOR_COUNT}
 	flags_info := vk.DescriptorSetLayoutBindingFlagsCreateInfo {
 		sType         = .DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
 		bindingCount  = 1,
 		pBindingFlags = &binding_flags,
 	}
-	binding := vk.DescriptorSetLayoutBinding {
-		binding         = 0,
-		descriptorType  = descriptor_type,
-		descriptorCount = descriptor_count,
-		stageFlags      = WVK_SHADER_STAGES,
-	}
-	layout_info := vk.DescriptorSetLayoutCreateInfo {
-		sType        = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		pNext        = &flags_info,
-		flags        = {.UPDATE_AFTER_BIND_POOL},
-		bindingCount = 1,
-		pBindings    = &binding,
-	}
-	return vk_check(vk.CreateDescriptorSetLayout(device, &layout_info, nil, out_layout), "vkCreateDescriptorSetLayout", 0, loc)
-}
 
-create_texture_set_layout :: proc(
-	device: vk.Device,
-	sampled_count: u32,
-	storage_count: u32,
-	out_layout: ^vk.DescriptorSetLayout,
-	loc := #caller_location,
-) -> Error {
-	binding_flags := [2]vk.DescriptorBindingFlags{
-		{.UPDATE_AFTER_BIND, .PARTIALLY_BOUND},
-		{.UPDATE_AFTER_BIND, .PARTIALLY_BOUND},
+	sampler_limit := min(set_limits[2], stage_limits[2])
+	if sampler_limit > limits.maxPerStageResources / 3 {
+		sampler_limit = limits.maxPerStageResources / 3
 	}
-	flags_info := vk.DescriptorSetLayoutBindingFlagsCreateInfo {
-		sType         = .DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-		bindingCount  = 2,
-		pBindingFlags = &binding_flags[0],
-	}
-	bindings := [2]vk.DescriptorSetLayoutBinding{
-		{
+	image_limit := (limits.maxPerStageResources - sampler_limit) / 2 if limits.maxPerStageResources > sampler_limit else 0
+
+	for index := 0; index < 3; index += 1 {
+		count := min(set_limits[index], stage_limits[index])
+		budget := sampler_limit if index == 2 else image_limit
+		if count > budget do count = budget
+		if count == 0 {
+			return unsupported_err(.Descriptor_Limit_Exceeded, "device descriptor buffer set count limit is zero", loc)
+		}
+		binding := vk.DescriptorSetLayoutBinding {
 			binding         = 0,
-			descriptorType  = .SAMPLED_IMAGE,
-			descriptorCount = sampled_count,
+			descriptorType  = types[index],
+			descriptorCount = 1,
 			stageFlags      = WVK_SHADER_STAGES,
-		},
-		{
-			binding         = 1,
-			descriptorType  = .STORAGE_IMAGE,
-			descriptorCount = storage_count,
-			stageFlags      = WVK_SHADER_STAGES,
-		},
+		}
+		layout_info := vk.DescriptorSetLayoutCreateInfo {
+			sType        = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+			pNext        = &flags_info,
+			flags        = {.DESCRIPTOR_BUFFER_EXT},
+			bindingCount = 1,
+			pBindings    = &binding,
+		}
+		variable_support := vk.DescriptorSetVariableDescriptorCountLayoutSupport {
+			sType = .DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT,
+		}
+		support := vk.DescriptorSetLayoutSupport {
+			sType = .DESCRIPTOR_SET_LAYOUT_SUPPORT,
+			pNext = &variable_support,
+		}
+		vk.GetDescriptorSetLayoutSupport(d.device, &layout_info, &support)
+		if !support.supported || variable_support.maxVariableDescriptorCount == 0 {
+			return unsupported_err(.Descriptor_Limit_Exceeded, "variable descriptor count layout unsupported", loc)
+		}
+		binding.descriptorCount = min(count, variable_support.maxVariableDescriptorCount)
+		vk.GetDescriptorSetLayoutSupport(d.device, &layout_info, &support)
+		if !support.supported {
+			return unsupported_err(.Descriptor_Limit_Exceeded, "descriptor buffer set layout unsupported", loc)
+		}
+		vk_check(vk.CreateDescriptorSetLayout(d.device, &layout_info, nil, &d.descriptor_layouts[index]), "vkCreateDescriptorSetLayout (descriptor buffer)", 0, loc) or_return
+		d.descriptor_counts[index] = binding.descriptorCount
+		vk.GetDescriptorSetLayoutBindingOffsetEXT(d.device, d.descriptor_layouts[index], 0, &d.descriptor_offsets[index])
 	}
-	layout_info := vk.DescriptorSetLayoutCreateInfo {
-		sType        = .DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		pNext        = &flags_info,
-		flags        = {.UPDATE_AFTER_BIND_POOL},
-		bindingCount = 2,
-		pBindings    = &bindings[0],
+
+	sampled_size := u64(props.sampledImageDescriptorSize)
+	storage_size := u64(props.storageImageDescriptorSize)
+	sampler_size := u64(props.samplerDescriptorSize)
+	offset_align := max(u64(props.descriptorBufferOffsetAlignment), 1)
+	d.resource_descriptor_stride = sampled_size + storage_size
+	d.sampler_descriptor_stride  = sampler_size
+
+	res_range := u64(props.maxResourceDescriptorBufferRange)
+	smp_range := u64(props.maxSamplerDescriptorBufferRange)
+	off0 := u64(d.descriptor_offsets[0])
+	off1 := u64(d.descriptor_offsets[1])
+	off2 := u64(d.descriptor_offsets[2])
+
+	max_tex := min(u64(d.descriptor_counts[0]), u64(d.descriptor_counts[1]), u64(MAX_DESCRIPTOR_HEAP_SLOTS))
+	if res_range <= off0 + off1 {
+		max_tex = 0
+	} else {
+		max_tex = min(max_tex, (res_range - off0 - off1) / (sampled_size + storage_size))
+		for max_tex > 0 {
+			storage_off := align_up(off0 + max_tex * sampled_size, offset_align, loc)
+			if storage_off + off1 + max_tex * storage_size <= res_range do break
+			max_tex -= 1
+		}
 	}
-	return vk_check(vk.CreateDescriptorSetLayout(device, &layout_info, nil, out_layout), "vkCreateDescriptorSetLayout (textures)", 0, loc)
+
+	max_smp := min(u64(d.descriptor_counts[2]), u64(limits.maxSamplerAllocationCount), u64(MAX_DESCRIPTOR_HEAP_SLOTS))
+	if smp_range <= off2 {
+		max_smp = 0
+	} else {
+		max_smp = min(max_smp, (smp_range - off2) / sampler_size)
+	}
+	if max_tex == 0 || max_smp == 0 {
+		return unsupported_err(.Descriptor_Limit_Exceeded, "device descriptor buffer range limits are zero", loc)
+	}
+
+	d.max_sampled_descriptors = u32(max_tex)
+	d.max_storage_descriptors = u32(max_tex)
+	d.max_sampler_descriptors = u32(max_smp)
+
+	push_range := vk.PushConstantRange {
+		stageFlags = WVK_SHADER_STAGES,
+		offset     = 0,
+		size       = size_of(u64),
+	}
+	pipeline_layout_info := vk.PipelineLayoutCreateInfo {
+		sType                  = .PIPELINE_LAYOUT_CREATE_INFO,
+		setLayoutCount         = u32(len(d.descriptor_layouts)),
+		pSetLayouts            = &d.descriptor_layouts[0],
+		pushConstantRangeCount = 1,
+		pPushConstantRanges    = &push_range,
+	}
+	return vk_check(vk.CreatePipelineLayout(d.device, &pipeline_layout_info, nil, &d.pipeline_layout), "vkCreatePipelineLayout", 0, loc)
 }
 
 // -----------------------------------------------------------------------------
@@ -2009,7 +2327,92 @@ assert_spirv :: proc(code: []byte, loc := #caller_location) {
 		loc,
 	)
 	magic := (^u32)(raw_data(code))^
-	assert(magic == 0x07230203, "PSO stage does not contain SPIR-V", loc)
+	assert(magic == SPIRV_MAGIC, "PSO stage does not contain SPIR-V", loc)
+}
+
+unpack_shader_package :: proc(data: []byte) -> (heap_spv: []byte, buffer_spv: []byte, is_package: bool, valid: bool) {
+	HEADER_SIZE :: 4 * size_of(u32)
+	if len(data) < HEADER_SIZE || uintptr(raw_data(data)) % align_of(u32) != 0 {
+		return nil, nil, false, false
+	}
+	header := ([^]u32)(raw_data(data))
+	if header[0] != SHADER_PACKAGE_MAGIC {
+		return nil, nil, false, false
+	}
+	version     := header[1]
+	heap_size   := int(header[2])
+	buffer_size := int(header[3])
+	if version != SHADER_PACKAGE_VERSION {
+		return nil, nil, true, false
+	}
+	if (heap_size != 0 && heap_size < 20) || (buffer_size != 0 && buffer_size < 20) ||
+	   ((heap_size | buffer_size) & 3) != 0 || (heap_size == 0 && buffer_size == 0) ||
+	   HEADER_SIZE + heap_size + buffer_size != len(data) {
+		return nil, nil, true, false
+	}
+	if heap_size > 0 {
+		heap_spv = data[HEADER_SIZE : HEADER_SIZE + heap_size]
+		if (^u32)(raw_data(heap_spv))^ != SPIRV_MAGIC do return nil, nil, true, false
+	}
+	if buffer_size > 0 {
+		buffer_spv = data[HEADER_SIZE + heap_size : HEADER_SIZE + heap_size + buffer_size]
+		if (^u32)(raw_data(buffer_spv))^ != SPIRV_MAGIC do return nil, nil, true, false
+	}
+	return heap_spv, buffer_spv, true, true
+}
+
+spirv_uses_descriptor_heap :: proc(code: []byte) -> bool {
+	SPV_OP_EXTENSION :: u16(10)
+	SPV_OP_FUNCTION  :: u16(54)
+	if len(code) < 5 * size_of(u32) || (len(code) % size_of(u32)) != 0 || uintptr(raw_data(code)) % align_of(u32) != 0 {
+		return false
+	}
+	words := ([^]u32)(raw_data(code))[:len(code) / size_of(u32)]
+	if words[0] != SPIRV_MAGIC do return false
+	for pos := 5; pos < len(words); {
+		w0 := words[pos]
+		wc := int(w0 >> 16)
+		op := u16(w0 & 0xFFFF)
+		if wc == 0 || pos + wc > len(words) || op == SPV_OP_FUNCTION do break
+		if op == SPV_OP_EXTENSION && wc > 1 {
+			name_bytes := ([^]byte)(&words[pos + 1])[:(wc - 1) * size_of(u32)]
+			name := string(cstring(raw_data(name_bytes)))
+			if name == "SPV_EXT_descriptor_heap" do return true
+		}
+		pos += wc
+	}
+	return false
+}
+
+resolve_shader_code :: proc(device: ^Device, code: []byte, loc := #caller_location) -> (spv: []byte, err: Error) {
+	if len(code) == 0 {
+		return nil, unsupported_err(.Feature_Unsupported, "shader stage bytecode is empty", loc)
+	}
+	if uintptr(raw_data(code)) % align_of(u32) != 0 || len(code) < 4 {
+		return nil, unsupported_err(.Feature_Unsupported, "shader stage bytecode must be 4-byte aligned", loc)
+	}
+	heap_spv, buffer_spv, is_package, valid := unpack_shader_package(code)
+	if is_package {
+		if !valid {
+			return nil, unsupported_err(.Feature_Unsupported, "invalid wvk shader package; recompile with tools/compile_shader.py", loc)
+		}
+		selected := heap_spv if device.descriptor_heap else buffer_spv
+		if len(selected) == 0 {
+			detail := "shader package lacks VK_EXT_descriptor_heap bytecode; recompile with tools/compile_shader.py" if device.descriptor_heap else "shader package lacks VK_EXT_descriptor_buffer fallback bytecode; recompile with tools/compile_shader.py"
+			return nil, unsupported_err(.Feature_Unsupported, detail, loc)
+		}
+		assert_spirv(selected, loc)
+		return selected, nil
+	}
+	magic := (^u32)(raw_data(code))^
+	if magic != SPIRV_MAGIC {
+		return nil, unsupported_err(.Feature_Unsupported, "shader stage is neither raw SPIR-V nor a wvk shader package", loc)
+	}
+	if !device.descriptor_heap && spirv_uses_descriptor_heap(code) {
+		return nil, unsupported_err(.Feature_Unsupported, "raw descriptor-heap SPIR-V cannot run on VK_EXT_descriptor_buffer fallback; recompile with tools/compile_shader.py", loc)
+	}
+	assert_spirv(code, loc)
+	return code, nil
 }
 
 create_shader_module :: proc(device: ^Device, code: []byte, loc := #caller_location) -> (module: vk.ShaderModule, err: Error) {
@@ -2101,6 +2504,17 @@ emit_root_pointer :: proc(commands: ^Command_Buffer, root: Gpu_Ptr, loc := #call
 	if root.ptr == nil do return
 	address := u64(uintptr(root.ptr))
 	assert((address & 15) == 0, "root GPU address must be 16-byte aligned", loc)
+	if commands.state.descriptor_heap {
+		info := vk.PushDataInfoEXT {
+			sType = .PUSH_DATA_INFO_EXT,
+			data = {
+				address = &address,
+				size    = size_of(address),
+			},
+		}
+		vk.CmdPushDataEXT(commands.command_buffer, &info)
+		return
+	}
 	vk.CmdPushConstants(
 		commands.command_buffer,
 		commands.state.pipeline_layout,
@@ -2111,22 +2525,41 @@ emit_root_pointer :: proc(commands: ^Command_Buffer, root: Gpu_Ptr, loc := #call
 	)
 }
 
-flush_descriptors :: proc(commands: ^Command_Buffer, bind_point: vk.PipelineBindPoint) {
+bind_descriptor_buffers :: proc(commands: ^Command_Buffer) {
 	device := commands.state
-	is_gfx := bind_point == .GRAPHICS
-
-	tex_dirty := &commands.texture_set_gfx_dirty if is_gfx else &commands.texture_set_comp_dirty
-	if tex_dirty^ && commands.bound_texture_heap != nil {
-		set0 := commands.bound_texture_heap.set
-		vk.CmdBindDescriptorSets(commands.command_buffer, bind_point, device.pipeline_layout, 0, 1, &set0, 0, nil)
-		tex_dirty^ = false
+	bindings: [2]vk.DescriptorBufferBindingInfoEXT
+	binding_count: u32 = 0
+	if commands.bound_texture_heap != nil {
+		bindings[binding_count] = {
+			sType   = .DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+			address = vk.DeviceAddress(uintptr(commands.bound_texture_heap.storage.range.ptr)),
+			usage   = {.RESOURCE_DESCRIPTOR_BUFFER_EXT},
+		}
+		binding_count += 1
 	}
-
-	smp_dirty := &commands.sampler_set_gfx_dirty if is_gfx else &commands.sampler_set_comp_dirty
-	if smp_dirty^ && commands.bound_sampler_heap != nil {
-		set1 := commands.bound_sampler_heap.set
-		vk.CmdBindDescriptorSets(commands.command_buffer, bind_point, device.pipeline_layout, 1, 1, &set1, 0, nil)
-		smp_dirty^ = false
+	sampler_binding := binding_count
+	if commands.bound_sampler_heap != nil {
+		bindings[binding_count] = {
+			sType   = .DESCRIPTOR_BUFFER_BINDING_INFO_EXT,
+			address = vk.DeviceAddress(uintptr(commands.bound_sampler_heap.storage.range.ptr)),
+			usage   = {.SAMPLER_DESCRIPTOR_BUFFER_EXT},
+		}
+		binding_count += 1
+	}
+	if binding_count == 0 do return
+	vk.CmdBindDescriptorBuffersEXT(commands.command_buffer, binding_count, &bindings[0])
+	for point in ([2]vk.PipelineBindPoint{.GRAPHICS, .COMPUTE}) {
+		required_flag := vk.QueueFlag.GRAPHICS if point == .GRAPHICS else vk.QueueFlag.COMPUTE
+		if required_flag not_in commands.queue_flags do continue
+		if commands.bound_texture_heap != nil {
+			indices := [2]u32{0, 0}
+			offsets := [2]vk.DeviceSize{0, commands.bound_texture_heap.storage_offset}
+			vk.CmdSetDescriptorBufferOffsetsEXT(commands.command_buffer, point, device.pipeline_layout, 0, 2, &indices[0], &offsets[0])
+		}
+		if commands.bound_sampler_heap != nil {
+			offset: vk.DeviceSize = 0
+			vk.CmdSetDescriptorBufferOffsetsEXT(commands.command_buffer, point, device.pipeline_layout, 2, 1, &sampler_binding, &offset)
+		}
 	}
 }
 

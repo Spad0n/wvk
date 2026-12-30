@@ -20,6 +20,7 @@ create_command_pool :: proc(
 	pool.allocator    = allocator
 	pool.state        = device
 	pool.family_index = q.family_index
+	pool.queue_flags  = q.flags
 	pool.timestamps   = q.timestamps
 	pool_info := vk.CommandPoolCreateInfo {
 		sType            = .COMMAND_POOL_CREATE_INFO,
@@ -96,6 +97,7 @@ begin_commands :: proc(pool: ^Command_Pool, loc := #caller_location) -> (cmd: ^C
 		commands.state = pool.state
 		commands.command_pool = pool.command_pool
 		commands.family_index = pool.family_index
+		commands.queue_flags = pool.queue_flags
 		allocate_info := vk.CommandBufferAllocateInfo {
 			sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
 			commandPool        = pool.command_pool,
@@ -156,10 +158,6 @@ begin_commands :: proc(pool: ^Command_Pool, loc := #caller_location) -> (cmd: ^C
 	commands.timestamp_count = 0
 	commands.bound_texture_heap = nil
 	commands.bound_sampler_heap = nil
-	commands.texture_set_gfx_dirty = false
-	commands.texture_set_comp_dirty = false
-	commands.sampler_set_gfx_dirty = false
-	commands.sampler_set_comp_dirty = false
 	commands.pending_barrier = {}
 	commands.acquire_barrier = {}
 	commands.submitted = false
@@ -325,16 +323,27 @@ set_texture_descriptor_heap :: proc(commands: ^Command_Buffer, heap: ^Texture_De
 	assert(commands != nil && heap != nil && commands.state == heap.state, "set_texture_descriptor_heap requires matching command buffer and heap", loc)
 	if commands.bound_texture_heap == heap do return
 	commands.bound_texture_heap = heap
-	commands.texture_set_gfx_dirty = true
-	commands.texture_set_comp_dirty = true
+	if !commands.state.descriptor_heap {
+		bind_descriptor_buffers(commands)
+		return
+	}
+	props := &commands.state.heap_properties
+	reserved_align := max(u64(props.imageDescriptorAlignment), u64(props.bufferDescriptorAlignment))
+	bind_info := make_heap_bind_info(heap.storage.range.gpu, reserved_align, u64(props.minResourceHeapReservedRange), loc)
+	vk.CmdBindResourceHeapEXT(commands.command_buffer, &bind_info)
 }
 
 set_sampler_descriptor_heap :: proc(commands: ^Command_Buffer, heap: ^Sampler_Descriptor_Heap, loc := #caller_location) {
 	assert(commands != nil && heap != nil && commands.state == heap.state, "set_sampler_descriptor_heap requires matching command buffer and heap", loc)
 	if commands.bound_sampler_heap == heap do return
 	commands.bound_sampler_heap = heap
-	commands.sampler_set_gfx_dirty = true
-	commands.sampler_set_comp_dirty = true
+	if !commands.state.descriptor_heap {
+		bind_descriptor_buffers(commands)
+		return
+	}
+	props := &commands.state.heap_properties
+	bind_info := make_heap_bind_info(heap.storage.range.gpu, u64(props.samplerDescriptorAlignment), u64(props.minSamplerHeapReservedRange), loc)
+	vk.CmdBindSamplerHeapEXT(commands.command_buffer, &bind_info)
 }
 
 set_viewport :: proc(commands: ^Command_Buffer, viewport: Viewport, loc := #caller_location) {
@@ -466,7 +475,6 @@ begin_render_pass :: proc(
 		pDepthAttachment     = &depth_attachment if desc.depth.render_view != nil else nil,
 		pStencilAttachment   = &stencil_attachment if desc.stencil.render_view != nil else nil,
 	}
-	flush_descriptors(commands, .GRAPHICS)
 	vk.CmdBeginRendering(commands.command_buffer, &rendering_info)
 
 	set_viewport(commands, {width = f32(area_view.width), height = f32(area_view.height), max_depth = 1.0}, loc)
@@ -490,7 +498,6 @@ draw :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil, "draw called with a null command buffer", loc)
-	flush_descriptors(commands, .GRAPHICS)
 	emit_root_pointer(commands, root, loc)
 	vk.CmdDraw(commands.command_buffer, vertex_count, instance_count, first_vertex, first_instance)
 }
@@ -508,7 +515,6 @@ draw_indexed_raw :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && commands.state != nil, "draw_indexed requires a valid command buffer", loc)
-	flush_descriptors(commands, .GRAPHICS)
 	emit_root_pointer(commands, root, loc)
 	bind_indices(commands, indices, type, loc)
 	vk.CmdDrawIndexed(commands.command_buffer, index_count, instance_count, first_index, vertex_offset, first_instance)
@@ -543,7 +549,6 @@ draw_indirect :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && commands.state != nil, "draw_indirect requires a valid command buffer", loc)
-	flush_descriptors(commands, .GRAPHICS)
 	emit_root_pointer(commands, root, loc)
 	actual_stride := u32(size_of(vk.DrawIndirectCommand)) if stride == 0 else stride
 	if commands.state.buffer_map != nil {
@@ -575,7 +580,6 @@ draw_indexed_indirect_raw :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && commands.state != nil, "draw_indexed_indirect requires a valid command buffer", loc)
-	flush_descriptors(commands, .GRAPHICS)
 	emit_root_pointer(commands, root, loc)
 	bind_indices(commands, indices, type, loc)
 	actual_stride := u32(size_of(vk.DrawIndexedIndirectCommand)) if stride == 0 else stride
@@ -628,7 +632,6 @@ draw_indirect_count :: proc(
 	assert(commands != nil && commands.state != nil, "draw_indirect_count requires a valid command buffer", loc)
 	assert(commands.state.caps.draw_indirect_count, "draw_indirect_count requires Device_Caps.draw_indirect_count", loc)
 	assert(count.size >= size_of(u32), "draw_indirect_count requires count.size >= 4 bytes", loc)
-	flush_descriptors(commands, .GRAPHICS)
 	emit_root_pointer(commands, root, loc)
 	actual_stride := u32(size_of(vk.DrawIndirectCommand)) if stride == 0 else stride
 	if commands.state.buffer_map != nil {
@@ -669,7 +672,6 @@ draw_indexed_indirect_count_raw :: proc(
 	assert(commands != nil && commands.state != nil, "draw_indexed_indirect_count requires a valid command buffer", loc)
 	assert(commands.state.caps.draw_indirect_count, "draw_indexed_indirect_count requires Device_Caps.draw_indirect_count", loc)
 	assert(count.size >= size_of(u32), "draw_indexed_indirect_count requires count.size >= 4 bytes", loc)
-	flush_descriptors(commands, .GRAPHICS)
 	emit_root_pointer(commands, root, loc)
 	bind_indices(commands, indices, type, loc)
 	actual_stride := u32(size_of(vk.DrawIndexedIndirectCommand)) if stride == 0 else stride
@@ -724,7 +726,6 @@ dispatch :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil, "dispatch called with a null command buffer", loc)
-	flush_descriptors(commands, .COMPUTE)
 	emit_root_pointer(commands, root, loc)
 	vk.CmdDispatch(commands.command_buffer, group_count.x, group_count.y, group_count.z)
 }
@@ -736,7 +737,6 @@ dispatch_indirect :: proc(
 	loc := #caller_location,
 ) {
 	assert(commands != nil && commands.state != nil, "dispatch_indirect requires a valid command buffer", loc)
-	flush_descriptors(commands, .COMPUTE)
 	emit_root_pointer(commands, root, loc)
 	if commands.state.buffer_map != nil {
 		buffer, offset := buffer_map_resolve(commands.state.buffer_map, arguments, loc)
@@ -996,7 +996,7 @@ barrier :: proc(
 	pending := &commands.pending_barrier
 	pending.sType          = .MEMORY_BARRIER_2
 	pending.srcStageMask  += to_vk_stage(before)
-	pending.srcAccessMask += to_vk_access(before_access)
+	pending.srcAccessMask += to_vk_access(before_access, commands.state.descriptor_heap)
 	pending.dstStageMask  += to_vk_stage(after)
-	pending.dstAccessMask += to_vk_access(after_access)
+	pending.dstAccessMask += to_vk_access(after_access, commands.state.descriptor_heap)
 }

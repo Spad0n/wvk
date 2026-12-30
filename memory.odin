@@ -76,7 +76,7 @@ destroy_gpu_heap :: proc(heap: Gpu_Heap, loc := #caller_location) {
 	if heap.owner == nil do return
 	assert(heap.owner.state != nil, "destroy_gpu_heap called on an already-destroyed Gpu_Heap", loc)
 	device := heap.owner.state
-	if device.buffer_map != nil {
+	if device.buffer_map != nil && heap.owner.record != nil {
 		buffer_map_remove(device.buffer_map, heap.owner.record, loc)
 	}
 	device_destroy_backing_buffer(device, heap.owner.backing)

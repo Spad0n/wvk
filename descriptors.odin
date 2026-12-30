@@ -1,98 +1,127 @@
 package wvk
 
-import "core:sync"
+import "base:intrinsics"
+import "core:mem"
 import vk "vendor:vulkan"
 
 // -----------------------------------------------------------------------------
-// Bindless Texture & Sampler Descriptor Heaps (Vulkan 1.3 UPDATE_AFTER_BIND)
+// Bindless Texture & Sampler Descriptor Heaps
+// Native: `VK_EXT_descriptor_heap` (zero VkImageView/VkSampler objects, lock-free)
+// Fallback: `VK_EXT_descriptor_buffer` (refcounted Descriptor_Object, lock-free on disjoint slots)
 // -----------------------------------------------------------------------------
+
+@(private = "file")
+release_descriptor_object :: proc(device: ^Device, object: ^Descriptor_Object, loc := #caller_location) {
+	if object == nil do return
+	if intrinsics.atomic_sub(&object.references, 1) > 1 do return
+	if object.view != 0 do vk.DestroyImageView(device.device, object.view, nil)
+	if object.sampler != 0 do vk.DestroySampler(device.device, object.sampler, nil)
+	free(object, device.allocator, loc)
+}
+
+@(private = "file")
+copy_descriptor_objects :: proc(
+	device: ^Device,
+	source: []^Descriptor_Object,
+	destination: []^Descriptor_Object,
+	loc := #caller_location,
+) {
+	for obj in source {
+		if obj != nil {
+			intrinsics.atomic_add(&obj.references, 1)
+		}
+	}
+	for obj in destination {
+		release_descriptor_object(device, obj, loc)
+	}
+	mem.copy(raw_data(destination), raw_data(source), len(source) * size_of(^Descriptor_Object))
+}
+
+@(private = "file")
+upload_texture_descriptors :: proc(heap: ^Texture_Descriptor_Heap, index: u32, count: u32) {
+	device := heap.state
+	stride := device.resource_descriptor_stride
+	if device.descriptor_heap {
+		byte_offset := u64(index) * stride
+		byte_count  := int(u64(count) * stride)
+		mem.copy_non_overlapping(
+			rawptr(uintptr(heap.storage.range.cpu) + uintptr(byte_offset)),
+			rawptr(uintptr(raw_data(heap.descriptors)) + uintptr(byte_offset)),
+			byte_count,
+		)
+		return
+	}
+	sampled_size := u64(device.descriptor_properties.sampledImageDescriptorSize)
+	storage_size := u64(device.descriptor_properties.storageImageDescriptorSize)
+	sampled_base := u64(device.descriptor_offsets[0])
+	storage_base := u64(heap.storage_offset) + u64(device.descriptor_offsets[1])
+	cpu_base     := uintptr(heap.storage.range.cpu)
+	cache_base   := uintptr(raw_data(heap.descriptors))
+	for slot := u64(index); slot < u64(index) + u64(count); slot += 1 {
+		cache_ptr := cache_base + uintptr(slot * stride)
+		mem.copy_non_overlapping(
+			rawptr(cpu_base + uintptr(sampled_base + slot * sampled_size)),
+			rawptr(cache_ptr),
+			int(sampled_size),
+		)
+		mem.copy_non_overlapping(
+			rawptr(cpu_base + uintptr(storage_base + slot * storage_size)),
+			rawptr(cache_ptr + uintptr(sampled_size)),
+			int(storage_size),
+		)
+	}
+}
 
 create_texture_descriptor_heap :: proc(
 	device: ^Device,
 	capacity: u32,
-	storage_capacity: u32 = 0,
 	loc := #caller_location,
 ) -> (res: ^Texture_Descriptor_Heap, err: Error) {
 	assert(device != nil && capacity > 0, "create_texture_descriptor_heap requires a valid device and capacity > 0", loc)
-	actual_storage := storage_capacity if storage_capacity != 0 else min(capacity, device.max_storage_descriptors)
-	if capacity > device.max_sampled_descriptors || actual_storage > device.max_storage_descriptors {
-		return nil, unsupported_err(.Descriptor_Limit_Exceeded, "Texture_Descriptor_Heap capacity exceeds device bindless descriptor limits", loc)
+	if capacity > device.max_sampled_descriptors {
+		return nil, unsupported_err(.Descriptor_Limit_Exceeded, "Texture_Descriptor_Heap capacity exceeds device descriptor limits", loc)
 	}
 
-	pool_sizes := [2]vk.DescriptorPoolSize{
-		{type = .SAMPLED_IMAGE, descriptorCount = device.max_sampled_descriptors},
-		{type = .STORAGE_IMAGE, descriptorCount = device.max_storage_descriptors},
-	}
-	pool_info := vk.DescriptorPoolCreateInfo {
-		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		flags         = {.UPDATE_AFTER_BIND},
-		maxSets       = 1,
-		poolSizeCount = 2,
-		pPoolSizes    = &pool_sizes[0],
-	}
-	pool: vk.DescriptorPool
-	vk_check(vk.CreateDescriptorPool(device.device, &pool_info, nil, &pool), "vkCreateDescriptorPool (textures)", 0, loc) or_return
-
-	alloc_info := vk.DescriptorSetAllocateInfo {
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &device.texture_set_layout,
-	}
-	set: vk.DescriptorSet
-	if err := vk_check(vk.AllocateDescriptorSets(device.device, &alloc_info, &set), "vkAllocateDescriptorSets (textures)", 0, loc); err != nil {
-		vk.DestroyDescriptorPool(device.device, pool, nil)
-		return nil, err
+	storage_offset: vk.DeviceSize = 0
+	size: vk.DeviceSize = vk.DeviceSize(u64(capacity) * device.resource_descriptor_stride)
+	if !device.descriptor_heap {
+		sampled_size := u64(device.descriptor_properties.sampledImageDescriptorSize)
+		storage_size := u64(device.descriptor_properties.storageImageDescriptorSize)
+		offset_align := max(u64(device.descriptor_properties.descriptorBufferOffsetAlignment), 1)
+		storage_offset = vk.DeviceSize(align_up(u64(device.descriptor_offsets[0]) + u64(capacity) * sampled_size, offset_align, loc))
+		size = storage_offset + device.descriptor_offsets[1] + vk.DeviceSize(u64(capacity) * storage_size)
+		if capacity > device.descriptor_counts[0] || capacity > device.descriptor_counts[1] ||
+		   size > device.descriptor_properties.maxResourceDescriptorBufferRange {
+			return nil, unsupported_err(.Descriptor_Limit_Exceeded, "Texture_Descriptor_Heap capacity exceeds device descriptor buffer limits", loc)
+		}
 	}
 
-	heap, heap_err := new(Texture_Descriptor_Heap, device.allocator, loc)
-	if heap_err != nil {
-		vk.DestroyDescriptorPool(device.device, pool, nil)
-		return nil, heap_err
-	}
-	sampled_views, sampled_err := make([]vk.ImageView, int(capacity), device.allocator, loc)
-	if sampled_err != nil {
-		free(heap, device.allocator, loc)
-		vk.DestroyDescriptorPool(device.device, pool, nil)
-		return nil, sampled_err
-	}
-	storage_views, storage_err := make([]vk.ImageView, int(actual_storage), device.allocator, loc)
-	if storage_err != nil {
-		delete(sampled_views, device.allocator, loc)
-		free(heap, device.allocator, loc)
-		vk.DestroyDescriptorPool(device.device, pool, nil)
-		return nil, storage_err
+	heap := new(Texture_Descriptor_Heap, device.allocator, loc) or_return
+	heap.state          = device
+	heap.capacity       = capacity
+	heap.storage_offset = storage_offset
+	defer if err != nil {
+		destroy_texture_descriptor_heap(heap, loc)
 	}
 
-	heap.state            = device
-	heap.pool             = pool
-	heap.set              = set
-	heap.sampled_views    = sampled_views
-	heap.storage_views    = storage_views
-	heap.capacity         = capacity
-	heap.storage_capacity = actual_storage
+	heap.storage     = device_allocate_descriptor_heap(device, size, .Texture, loc) or_return
+	heap.descriptors = make([]byte, int(u64(capacity) * device.resource_descriptor_stride), device.allocator, loc) or_return
+	if !device.descriptor_heap {
+		heap.objects = make([]^Descriptor_Object, int(capacity), device.allocator, loc) or_return
+	}
 	return heap, nil
 }
 
 destroy_texture_descriptor_heap :: proc(heap: ^Texture_Descriptor_Heap, loc := #caller_location) {
 	if heap == nil do return
-	allocator := heap.state.allocator
-	vk_dev := heap.state.device
-	for view in heap.sampled_views {
-		if view != 0 {
-			vk.DestroyImageView(vk_dev, view, nil)
-		}
+	device    := heap.state
+	allocator := device.allocator
+	for obj in heap.objects {
+		release_descriptor_object(device, obj, loc)
 	}
-	for view in heap.storage_views {
-		if view != 0 {
-			vk.DestroyImageView(vk_dev, view, nil)
-		}
-	}
-	if heap.pool != 0 {
-		vk.DestroyDescriptorPool(vk_dev, heap.pool, nil)
-	}
-	delete(heap.sampled_views, allocator, loc)
-	delete(heap.storage_views, allocator, loc)
+	destroy_gpu_heap(heap.storage, loc)
+	delete(heap.objects, allocator, loc)
+	delete(heap.descriptors, allocator, loc)
 	free(heap, allocator, loc)
 }
 
@@ -103,69 +132,110 @@ create_sampler_descriptor_heap :: proc(
 ) -> (res: ^Sampler_Descriptor_Heap, err: Error) {
 	assert(device != nil && capacity > 0, "create_sampler_descriptor_heap requires a valid device and capacity > 0", loc)
 	if capacity > device.max_sampler_descriptors {
-		return nil, unsupported_err(.Descriptor_Limit_Exceeded, "Sampler_Descriptor_Heap capacity exceeds device bindless sampler limits", loc)
+		return nil, unsupported_err(.Descriptor_Limit_Exceeded, "Sampler_Descriptor_Heap capacity exceeds device sampler descriptor limits", loc)
 	}
 
-	pool_size := vk.DescriptorPoolSize {
-		type            = .SAMPLER,
-		descriptorCount = device.max_sampler_descriptors,
-	}
-	pool_info := vk.DescriptorPoolCreateInfo {
-		sType         = .DESCRIPTOR_POOL_CREATE_INFO,
-		flags         = {.UPDATE_AFTER_BIND},
-		maxSets       = 1,
-		poolSizeCount = 1,
-		pPoolSizes    = &pool_size,
-	}
-	pool: vk.DescriptorPool
-	vk_check(vk.CreateDescriptorPool(device.device, &pool_info, nil, &pool), "vkCreateDescriptorPool (samplers)", 0, loc) or_return
-
-	alloc_info := vk.DescriptorSetAllocateInfo {
-		sType              = .DESCRIPTOR_SET_ALLOCATE_INFO,
-		descriptorPool     = pool,
-		descriptorSetCount = 1,
-		pSetLayouts        = &device.sampler_set_layout,
-	}
-	set: vk.DescriptorSet
-	if err := vk_check(vk.AllocateDescriptorSets(device.device, &alloc_info, &set), "vkAllocateDescriptorSets (samplers)", 0, loc); err != nil {
-		vk.DestroyDescriptorPool(device.device, pool, nil)
-		return nil, err
+	offset := vk.DeviceSize(0) if device.descriptor_heap else device.descriptor_offsets[2]
+	size := vk.DeviceSize(u64(capacity) * device.sampler_descriptor_stride) + offset
+	if !device.descriptor_heap &&
+	   (capacity > device.descriptor_counts[2] || size > device.descriptor_properties.maxSamplerDescriptorBufferRange) {
+		return nil, unsupported_err(.Descriptor_Limit_Exceeded, "Sampler_Descriptor_Heap capacity exceeds device descriptor buffer limits", loc)
 	}
 
-	heap, heap_err := new(Sampler_Descriptor_Heap, device.allocator, loc)
-	if heap_err != nil {
-		vk.DestroyDescriptorPool(device.device, pool, nil)
-		return nil, heap_err
-	}
-	samplers, smp_err := make([]vk.Sampler, int(capacity), device.allocator, loc)
-	if smp_err != nil {
-		free(heap, device.allocator, loc)
-		vk.DestroyDescriptorPool(device.device, pool, nil)
-		return nil, smp_err
-	}
-
+	heap := new(Sampler_Descriptor_Heap, device.allocator, loc) or_return
 	heap.state    = device
-	heap.pool     = pool
-	heap.set      = set
-	heap.samplers = samplers
 	heap.capacity = capacity
+	defer if err != nil {
+		destroy_sampler_descriptor_heap(heap, loc)
+	}
+
+	heap.storage     = device_allocate_descriptor_heap(device, size, .Sampler, loc) or_return
+	heap.descriptors = make([]byte, int(u64(capacity) * device.sampler_descriptor_stride), device.allocator, loc) or_return
+	if !device.descriptor_heap {
+		heap.objects = make([]^Descriptor_Object, int(capacity), device.allocator, loc) or_return
+	}
 	return heap, nil
 }
 
 destroy_sampler_descriptor_heap :: proc(heap: ^Sampler_Descriptor_Heap, loc := #caller_location) {
 	if heap == nil do return
-	allocator := heap.state.allocator
-	vk_dev := heap.state.device
-	for smp in heap.samplers {
-		if smp != 0 {
-			vk.DestroySampler(vk_dev, smp, nil)
-		}
+	device    := heap.state
+	allocator := device.allocator
+	for obj in heap.objects {
+		release_descriptor_object(device, obj, loc)
 	}
-	if heap.pool != 0 {
-		vk.DestroyDescriptorPool(vk_dev, heap.pool, nil)
-	}
-	delete(heap.samplers, allocator, loc)
+	destroy_gpu_heap(heap.storage, loc)
+	delete(heap.objects, allocator, loc)
+	delete(heap.descriptors, allocator, loc)
 	free(heap, allocator, loc)
+}
+
+copy_texture_descriptors :: proc(
+	source: ^Texture_Descriptor_Heap,
+	source_index: u32,
+	destination: ^Texture_Descriptor_Heap,
+	destination_index: u32,
+	count: u32,
+	loc := #caller_location,
+) {
+	assert(source != nil && destination != nil && source.state == destination.state, "copy_texture_descriptors requires matching valid heaps", loc)
+	assert(source_index <= source.capacity && count <= source.capacity - source_index, "copy_texture_descriptors source range out of bounds", loc)
+	assert(destination_index <= destination.capacity && count <= destination.capacity - destination_index, "copy_texture_descriptors destination range out of bounds", loc)
+	if count == 0 || (source == destination && source_index == destination_index) do return
+
+	if source.objects != nil {
+		copy_descriptor_objects(
+			source.state,
+			source.objects[source_index : source_index + count],
+			destination.objects[destination_index : destination_index + count],
+			loc,
+		)
+	}
+	stride := source.state.resource_descriptor_stride
+	mem.copy(
+		rawptr(uintptr(raw_data(destination.descriptors)) + uintptr(u64(destination_index) * stride)),
+		rawptr(uintptr(raw_data(source.descriptors)) + uintptr(u64(source_index) * stride)),
+		int(u64(count) * stride),
+	)
+	upload_texture_descriptors(destination, destination_index, count)
+}
+
+copy_sampler_descriptors :: proc(
+	source: ^Sampler_Descriptor_Heap,
+	source_index: u32,
+	destination: ^Sampler_Descriptor_Heap,
+	destination_index: u32,
+	count: u32,
+	loc := #caller_location,
+) {
+	assert(source != nil && destination != nil && source.state == destination.state, "copy_sampler_descriptors requires matching valid heaps", loc)
+	assert(source_index <= source.capacity && count <= source.capacity - source_index, "copy_sampler_descriptors source range out of bounds", loc)
+	assert(destination_index <= destination.capacity && count <= destination.capacity - destination_index, "copy_sampler_descriptors destination range out of bounds", loc)
+	if count == 0 || (source == destination && source_index == destination_index) do return
+
+	device := source.state
+	if source.objects != nil {
+		copy_descriptor_objects(
+			device,
+			source.objects[source_index : source_index + count],
+			destination.objects[destination_index : destination_index + count],
+			loc,
+		)
+	}
+	stride := device.sampler_descriptor_stride
+	dst_byte_offset := u64(destination_index) * stride
+	byte_count      := int(u64(count) * stride)
+	mem.copy(
+		rawptr(uintptr(raw_data(destination.descriptors)) + uintptr(dst_byte_offset)),
+		rawptr(uintptr(raw_data(source.descriptors)) + uintptr(u64(source_index) * stride)),
+		byte_count,
+	)
+	base_offset := u64(0) if device.descriptor_heap else u64(device.descriptor_offsets[2])
+	mem.copy_non_overlapping(
+		rawptr(uintptr(destination.storage.range.cpu) + uintptr(base_offset + dst_byte_offset)),
+		rawptr(uintptr(raw_data(destination.descriptors)) + uintptr(dst_byte_offset)),
+		byte_count,
+	)
 }
 
 write_texture_descriptor :: proc(
@@ -177,8 +247,7 @@ write_texture_descriptor :: proc(
 	loc := #caller_location,
 ) -> Error {
 	assert(heap != nil && texture != nil && heap.state == texture.state, "write_texture_descriptor requires a valid heap and matching texture", loc)
-	max_index := heap.capacity if type == .Sampled else heap.storage_capacity
-	assert(index < max_index, "write_texture_descriptor index out of range for descriptor type", loc)
+	assert(index < heap.capacity, "write_texture_descriptor index out of range", loc)
 
 	descriptor_usage := vk.ImageUsageFlags{.SAMPLED} if type == .Sampled else vk.ImageUsageFlags{.STORAGE}
 
@@ -216,33 +285,62 @@ write_texture_descriptor :: proc(
 	}
 
 	device := heap.state
-	new_view: vk.ImageView
-	vk_check(vk.CreateImageView(device.device, &view_info, nil, &new_view), "vkCreateImageView (descriptor)", 0, loc) or_return
+	stride := device.resource_descriptor_stride
+	slot_ptr := rawptr(uintptr(raw_data(heap.descriptors)) + uintptr(u64(index) * stride))
 
-	image_info := vk.DescriptorImageInfo {
-		imageView   = new_view,
-		imageLayout = .GENERAL,
-	}
-	write := vk.WriteDescriptorSet {
-		sType           = .WRITE_DESCRIPTOR_SET,
-		dstSet          = heap.set,
-		dstBinding      = 0 if type == .Sampled else 1,
-		dstArrayElement = index,
-		descriptorCount = 1,
-		descriptorType  = .SAMPLED_IMAGE if type == .Sampled else .STORAGE_IMAGE,
-		pImageInfo      = &image_info,
+	if !device.descriptor_heap {
+		object := new(Descriptor_Object, device.allocator, loc) or_return
+		object.references = 1
+		if view_err := vk_check(vk.CreateImageView(device.device, &view_info, nil, &object.view), "vkCreateImageView (descriptor)", 0, loc); view_err != nil {
+			free(object, device.allocator, loc)
+			return view_err
+		}
+		image_info := vk.DescriptorImageInfo {
+			imageView   = object.view,
+			imageLayout = .GENERAL,
+		}
+		get_info := vk.DescriptorGetInfoEXT {
+			sType = .DESCRIPTOR_GET_INFO_EXT,
+			type  = .SAMPLED_IMAGE if type == .Sampled else .STORAGE_IMAGE,
+		}
+		if type == .Sampled {
+			get_info.data.pSampledImage = &image_info
+		} else {
+			get_info.data.pStorageImage = &image_info
+		}
+		sampled_size := device.descriptor_properties.sampledImageDescriptorSize
+		storage_size := device.descriptor_properties.storageImageDescriptorSize
+		mem.zero(slot_ptr, int(stride))
+		dst_ptr  := slot_ptr if type == .Sampled else rawptr(uintptr(slot_ptr) + uintptr(sampled_size))
+		dst_size := sampled_size if type == .Sampled else storage_size
+		vk.GetDescriptorEXT(device.device, &get_info, dst_size, dst_ptr)
+		release_descriptor_object(device, heap.objects[index], loc)
+		heap.objects[index] = object
+		upload_texture_descriptors(heap, index, 1)
+		return nil
 	}
 
-	sync.mutex_lock(&heap.mutex)
-	vk.UpdateDescriptorSets(device.device, 1, &write, 0, nil)
-	target_views := heap.sampled_views if type == .Sampled else heap.storage_views
-	old_view := target_views[index]
-	target_views[index] = new_view
-	sync.mutex_unlock(&heap.mutex)
-
-	if old_view != 0 {
-		vk.DestroyImageView(device.device, old_view, nil)
+	image_descriptor := vk.ImageDescriptorInfoEXT {
+		sType  = .IMAGE_DESCRIPTOR_INFO_EXT,
+		pView  = &view_info,
+		layout = .GENERAL,
 	}
+	descriptor_info := vk.ResourceDescriptorInfoEXT {
+		sType = .RESOURCE_DESCRIPTOR_INFO_EXT,
+		type  = .SAMPLED_IMAGE if type == .Sampled else .STORAGE_IMAGE,
+		data  = {pImage = &image_descriptor},
+	}
+	mem.zero(slot_ptr, int(stride))
+	destination := vk.HostAddressRangeEXT {
+		address = slot_ptr,
+		size    = int(device.heap_properties.imageDescriptorSize),
+	}
+	vk_check(vk.WriteResourceDescriptorsEXT(device.device, 1, &descriptor_info, &destination), "vkWriteResourceDescriptorsEXT", 0, loc) or_return
+	mem.copy_non_overlapping(
+		rawptr(uintptr(heap.storage.range.cpu) + uintptr(u64(index) * stride)),
+		slot_ptr,
+		int(stride),
+	)
 	return nil
 }
 
@@ -270,30 +368,41 @@ write_sampler_descriptor :: proc(
 		maxLod           = vk.LOD_CLAMP_NONE,
 	}
 
-	new_sampler: vk.Sampler
-	vk_check(vk.CreateSampler(device.device, &sampler_info, nil, &new_sampler), "vkCreateSampler (descriptor)", 0, loc) or_return
+	stride   := device.sampler_descriptor_stride
+	slot_ptr := rawptr(uintptr(raw_data(heap.descriptors)) + uintptr(u64(index) * stride))
 
-	image_info := vk.DescriptorImageInfo {
-		sampler = new_sampler,
-	}
-	write := vk.WriteDescriptorSet {
-		sType           = .WRITE_DESCRIPTOR_SET,
-		dstSet          = heap.set,
-		dstBinding      = 0,
-		dstArrayElement = index,
-		descriptorCount = 1,
-		descriptorType  = .SAMPLER,
-		pImageInfo      = &image_info,
+	if !device.descriptor_heap {
+		object := new(Descriptor_Object, device.allocator, loc) or_return
+		object.references = 1
+		if smp_err := vk_check(vk.CreateSampler(device.device, &sampler_info, nil, &object.sampler), "vkCreateSampler (descriptor)", 0, loc); smp_err != nil {
+			free(object, device.allocator, loc)
+			return smp_err
+		}
+		get_info := vk.DescriptorGetInfoEXT {
+			sType = .DESCRIPTOR_GET_INFO_EXT,
+			type  = .SAMPLER,
+			data  = {pSampler = &object.sampler},
+		}
+		vk.GetDescriptorEXT(device.device, &get_info, int(stride), slot_ptr)
+		release_descriptor_object(device, heap.objects[index], loc)
+		heap.objects[index] = object
+		mem.copy_non_overlapping(
+			rawptr(uintptr(heap.storage.range.cpu) + uintptr(u64(device.descriptor_offsets[2]) + u64(index) * stride)),
+			slot_ptr,
+			int(stride),
+		)
+		return nil
 	}
 
-	sync.mutex_lock(&heap.mutex)
-	vk.UpdateDescriptorSets(device.device, 1, &write, 0, nil)
-	old_sampler := heap.samplers[index]
-	heap.samplers[index] = new_sampler
-	sync.mutex_unlock(&heap.mutex)
-
-	if old_sampler != 0 {
-		vk.DestroySampler(device.device, old_sampler, nil)
+	destination := vk.HostAddressRangeEXT {
+		address = slot_ptr,
+		size    = int(stride),
 	}
+	vk_check(vk.WriteSamplerDescriptorsEXT(device.device, 1, &sampler_info, &destination), "vkWriteSamplerDescriptorsEXT", 0, loc) or_return
+	mem.copy_non_overlapping(
+		rawptr(uintptr(heap.storage.range.cpu) + uintptr(u64(index) * stride)),
+		slot_ptr,
+		int(stride),
+	)
 	return nil
 }

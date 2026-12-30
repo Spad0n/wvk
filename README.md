@@ -1,21 +1,21 @@
 # wvk
 
-A thin Vulkan 1.3 abstraction in Odin using Buffer Device Address (BDA) and bindless `UPDATE_AFTER_BIND` descriptor heaps.
+A thin Vulkan 1.3+ abstraction in Odin using Buffer Device Address (BDA) and dual-backend bindless descriptor heaps (native `VK_EXT_descriptor_heap` with automatic `VK_EXT_descriptor_buffer` fallback).
 
 ## Overview
 
-- **Vulkan 1.3 core**: dynamic rendering, synchronization2, timeline semaphores, scalar block layout, 64-bit BDA (`Gpu_Ptr`, `Mem_Ptr`, `Ptr(T)`, `Slice(T)`), with optional `VK_KHR_device_address_commands` and `VK_KHR_unified_image_layouts`.
-- **Bindless textures & samplers**: application-owned `Texture_Descriptor_Heap` (Set 0: sampled binding 0, storage binding 1) and `Sampler_Descriptor_Heap` (Set 1: binding 0), plus an 8-byte push constant root pointer.
+- **Vulkan 1.3+ core**: dynamic rendering, synchronization2, timeline semaphores, scalar block layout, 64-bit BDA (`Gpu_Ptr`, `Mem_Ptr`, `Ptr(T)`, `Slice(T)`), opportunistic Vulkan 1.4 (`maintenance5` core when `VK_EXT_descriptor_heap` is active), plus optional `VK_KHR_device_address_commands`, `VK_KHR_unified_image_layouts`, and `VK_KHR/EXT_swapchain_maintenance1`.
+- **Dual-backend bindless textures & samplers**: application-owned `Texture_Descriptor_Heap` and `Sampler_Descriptor_Heap` with lock-free writes and descriptor copies (`copy_texture_descriptors` / `copy_sampler_descriptors`), backed natively by `VK_EXT_descriptor_heap` (`ResourceDescriptorHeap` / `SamplerDescriptorHeap` + 8-byte `vkCmdPushDataEXT`) or automatically falling back to `VK_EXT_descriptor_buffer` (Set 0 sampled / Set 1 storage / Set 2 samplers + 8-byte push constant root pointer).
 - **Multi-queue & multithreaded recording**: `.Main`, `.Compute`, and `.Transfer` queues (with transparent fallback to `.Main`), per-thread `Command_Pool`s, and split dynamic render passes (`{.Suspending}` / `{.Resuming}`).
-- **Built-in GPU suballocators**: `Bump_Allocator` (with lock-free `bump_allocate_atomic`), O(1) coalescing `Heap_Allocator`, and `Texture_Allocator`.
-- **Swapchain presentation**: callback-based `Present_Setup` (works with SDL3, GLFW, Win32, etc.), dynamic present mode & format switching, and `Surface_Transform` pre-rotation helpers.
+- **Built-in GPU suballocators & async queues**: `Bump_Allocator` (with lock-free `bump_allocate_atomic`), O(1) coalescing `Heap_Allocator`, `Texture_Allocator`, timeline-driven `Delete_Queue`, and asynchronous staging `Upload_Queue` (with 2D/3D texture tiling and compute-assisted uploads).
+- **Swapchain presentation**: callback-based `Present_Setup` (works with SDL3, GLFW, Win32, Android `ANativeWindow`, etc.), dynamic present mode & format switching, mobile `COLOR_ATTACHMENT_OPTIMAL` render layout on Android, and `Surface_Transform` pre-rotation helpers.
 - **Dear ImGui backend (`wvk_imgui`)**: optional pure-`wvk` Dear ImGui 1.93+ renderer with SDL3, GLFW, and Win32 platform wrappers.
 
 ## Requirements
 
 - [Odin](https://odin-lang.org/) (uses `vendor:vulkan` and, for windowed examples, `vendor:sdl3`)
-- A Vulkan 1.3 runtime and GPU driver (Linux or Windows)
-- [DXC](https://github.com/microsoft/DirectXShaderCompiler) (optional — precompiled `.spv` shaders are included; only needed if you modify `.hlsl` files)
+- A Vulkan 1.3+ runtime and GPU driver supporting `VK_EXT_descriptor_heap` (+ `VK_KHR_shader_untyped_pointers` + `maintenance5`) or `VK_EXT_descriptor_buffer` (Windows, Linux, or Android)
+- Python 3 + [DXC](https://github.com/microsoft/DirectXShaderCompiler) (with `-fspv-use-descriptor-heap` support to build dual-backend `"WVKS"` packages; optional — precompiled `.spv` shaders are included, only needed if you modify `.hlsl` files)
 - `git`, `clang` + `ar` (Linux) or Visual Studio MSVC `cl.exe` + `lib.exe` (Windows) — **only** if you use `wvk_imgui`
 
 ## Tests & Examples
@@ -26,9 +26,10 @@ Run the unit/GPU test suite (headless):
 odin test .
 ```
 
-Simulate a restricted/mobile Vulkan 1.3 profile (disables optional extensions & dedicated queues):
+Test the `VK_EXT_descriptor_buffer` fallback path or simulate a restricted/mobile Vulkan 1.3 profile (disables optional extensions, descriptor heap & dedicated queues):
 
 ```sh
+odin test . -define:WVK_DISABLE_DESCRIPTOR_HEAP=true
 odin test . -define:WVK_MINIMAL_PROFILE=true
 ```
 
@@ -75,7 +76,8 @@ git submodule update --init --recursive
 
 For testing fallback paths on desktop GPUs, `wvk` exposes optional `-define:` flags:
 
-- `WVK_MINIMAL_PROFILE=true` (enables all `WVK_DISABLE_*` overrides below except KHR swapchain maintenance)
+- `WVK_MINIMAL_PROFILE=true` (enables all `WVK_DISABLE_*` overrides below except `WVK_DISABLE_KHR_SWAPCHAIN_MAINTENANCE`)
+- `WVK_DISABLE_DESCRIPTOR_HEAP=true` (forces the `VK_EXT_descriptor_buffer` fallback backend)
 - `WVK_DISABLE_DEVICE_ADDRESS_COMMANDS=true` (forces the lock-free `Buffer_Address_Map` fallback)
 - `WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS=true`
 - `WVK_DISABLE_MULTI_QUEUE=true`
@@ -85,17 +87,22 @@ For testing fallback paths on desktop GPUs, `wvk` exposes optional `-define:` fl
 - `WVK_DISABLE_STORAGE_READ_WITHOUT_FORMAT=true`
 - `WVK_DISABLE_VERTEX_STORES=true`
 - `WVK_DISABLE_SHADER_DEMOTE=true`
+- `WVK_DISABLE_SWAPCHAIN_MAINTENANCE=true`
 - `WVK_DISABLE_KHR_SWAPCHAIN_MAINTENANCE=true`
 
 ## Shaders (`shader.hlsl`)
 
-Shaders are written in HLSL 2021 using `#include "shader.hlsl"` (which provides `GpuPtr`, `gpu_root<T>()`, `gpu_load<T>()`, `gpu_store<T>()`, `gpu_texture_*`, `gpu_rw_texture_*`, `gpu_sampler*`, and explicit `*_nonuniform` variants) and compiled to SPIR-V with DXC:
+Shaders are written in HLSL 2021 using `#include "shader.hlsl"` (which provides `GpuPtr`, `gpu_root<T>()`, `gpu_load<T>()`, `gpu_store<T>()`, `gpu_texture_*`, `gpu_rw_texture_*`, `gpu_sampler*`, and explicit `*_nonuniform` variants).
+
+For any shader using textures or samplers, compile it with `tools/compile_shader.py` to produce a dual-backend `"WVKS"` package containing both the native `VK_EXT_descriptor_heap` SPIR-V and the `VK_EXT_descriptor_buffer` fallback SPIR-V (automatically selected at PSO creation time):
 
 ```sh
-dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T vs_6_6 -E vertexMain   my_shader.hlsl -Fo my_vs.spv
-dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T ps_6_6 -E fragmentMain my_shader.hlsl -Fo my_fs.spv
-dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T cs_6_6 -E main         my_shader.hlsl -Fo my_cs.spv
+python3 tools/compile_shader.py my_shader.hlsl -T vs_6_6 -E vertexMain   -o my_vs.spv
+python3 tools/compile_shader.py my_shader.hlsl -T ps_6_6 -E fragmentMain -o my_fs.spv
+python3 tools/compile_shader.py my_shader.hlsl -T cs_6_6 -E main         -o my_cs.spv
 ```
+
+*(You can override the DXC binary path with `--dxc /path/to/dxc` or the `WVK_DXC` environment variable. Pure BDA-only shaders that do not access textures or samplers can still be compiled directly to raw SPIR-V with `dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout`.)*
 
 Embed the resulting `.spv` binaries in Odin with `#load("my_vs.spv", []u32)` and pass `slice.to_bytes(...)` to `create_graphics_pso` / `create_compute_pso`.
 

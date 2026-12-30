@@ -1,4 +1,4 @@
-/* -*- compile-command: "dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T vs_6_6 -E vertexMain imgui_wvk.hlsl -Fo imgui_wvk_vs.spv && dxc -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -T ps_6_6 -E fragmentMain imgui_wvk.hlsl -Fo imgui_wvk_fs.spv" -*- */
+/* -*- compile-command: "python3 ../tools/compile_shader.py imgui_wvk.hlsl -T vs_6_6 -E vertexMain -o imgui_wvk_vs.spv && python3 ../tools/compile_shader.py imgui_wvk.hlsl -T ps_6_6 -E fragmentMain -o imgui_wvk_fs.spv" -*- */
 
 #include "../shader.hlsl"
 

@@ -82,9 +82,9 @@ format_error :: proc(err: Error, buf: []byte) -> string {
 // -----------------------------------------------------------------------------
 
 /*
-Creates a Vulkan 1.3 core graphics/compute/transfer device using Buffer Device Address (BDA) and
-bindless `UPDATE_AFTER_BIND` descriptor sets (Set 0 textures, Set 1 samplers), either headless or
-with window presentation.
+Creates a Vulkan 1.3+ graphics/compute/transfer device using Buffer Device Address (BDA) and
+bindless descriptors: native `VK_EXT_descriptor_heap` when available (unless disabled via
+`WVK_DISABLE_DESCRIPTOR_HEAP`), or automatic fallback to `VK_EXT_descriptor_buffer`.
 
 `allocator` is stored on `Device` and used for all device-owned host allocations; every API call
 forwards its `#caller_location` so `core:mem.Tracking_Allocator` reports exact user call sites.
@@ -185,7 +185,7 @@ create_device :: proc(
 		applicationVersion = vk.MAKE_VERSION(0, 3, 0),
 		pEngineName        = "wvk_hlsl",
 		engineVersion      = vk.MAKE_VERSION(0, 3, 0),
-		apiVersion         = vk.API_VERSION_1_3,
+		apiVersion         = vk.API_VERSION_1_4 if loader_version >= vk.API_VERSION_1_4 else vk.API_VERSION_1_3,
 	}
 	instance_info := vk.InstanceCreateInfo {
 		sType                   = .INSTANCE_CREATE_INFO,
@@ -236,7 +236,7 @@ create_device :: proc(
 	for index: u32 = 0; index < physical_device_count; index += 1 {
 		physical_device := physical_devices[index]
 		candidate: Candidate
-		compatible := inspect_candidate(physical_device, state.surface, khr_surface_maintenance1, ext_surface_maintenance1, actual_desc, &candidate, loc) or_return
+		compatible := inspect_candidate(physical_device, state.surface, loader_version, khr_surface_maintenance1, ext_surface_maintenance1, actual_desc, &candidate, loc) or_return
 		if !compatible {
 			if len(candidate.missing_extension) > 0 {
 				last_missing_ext = candidate.missing_extension
@@ -266,6 +266,10 @@ create_device :: proc(
 	state.physical_device = selected.physical_device
 	state.physical_properties = selected.properties
 	state.device_name_buf = selected.properties.deviceName
+	state.descriptor_heap = selected.descriptor_heap
+	state.maintenance5 = selected.maintenance5
+	state.heap_properties = selected.heap_properties
+	state.descriptor_properties = selected.descriptor_properties
 	state.max_timeline_value_difference = selected.vulkan12_properties.maxTimelineSemaphoreValueDifference
 	state.memory_properties = selected.memory_properties
 	state.texture_compression_etc2 = selected.texture_compression_etc2
@@ -297,6 +301,7 @@ create_device :: proc(
 		}
 		append(&state.queues, Physical_Queue{
 			family_index         = selected.queue_families[type],
+			flags                = selected.queue_flags[type],
 			timestamps           = selected.timestamps[type],
 			command_submit_infos = cmd_infos,
 			wait_submit_infos    = wait_infos,
@@ -314,7 +319,15 @@ create_device :: proc(
 	}
 
 	enabled_features: Queried_Features
-	init_queried_features(&enabled_features, selected.address_commands, selected.unified_image_layouts, selected.swapchain_maintenance)
+	init_queried_features(
+		&enabled_features,
+		selected.maintenance5,
+		selected.descriptor_heap,
+		!selected.descriptor_heap,
+		selected.address_commands,
+		selected.unified_image_layouts,
+		selected.swapchain_maintenance,
+	)
 	enabled_features.core.features.imageCubeArray                                 = b32(selected.image_cube_array)
 	enabled_features.core.features.samplerAnisotropy                              = true
 	enabled_features.core.features.shaderInt16                                    = true
@@ -329,10 +342,11 @@ create_device :: proc(
 	enabled_features.core.features.fragmentStoresAndAtomics                       = true
 	enabled_features.core.features.vertexPipelineStoresAndAtomics                 = b32(selected.vertex_pipeline_stores_and_atomics)
 	enabled_features.core.features.shaderStorageImageReadWithoutFormat            = b32(selected.storage_read_without_format)
+	enabled_features.core.features.shaderStorageImageWriteWithoutFormat           = b32(selected.storage_write_without_format)
 	enabled_features.core.features.multiDrawIndirect                              = true
 	enabled_features.core.features.drawIndirectFirstInstance                      = true
-	enabled_features.core.features.shaderSampledImageArrayDynamicIndexing         = true
-	enabled_features.core.features.shaderStorageImageArrayDynamicIndexing         = true
+	enabled_features.core.features.shaderSampledImageArrayDynamicIndexing         = b32(!selected.descriptor_heap)
+	enabled_features.core.features.shaderStorageImageArrayDynamicIndexing         = b32(!selected.descriptor_heap)
 	enabled_features.vulkan11.storageBuffer16BitAccess                            = true
 	enabled_features.vulkan11.storagePushConstant16                               = b32(selected.storage_push_constant16)
 	enabled_features.vulkan11.storageInputOutput16                                = b32(selected.storage_input_output16)
@@ -343,22 +357,33 @@ create_device :: proc(
 	enabled_features.vulkan12.bufferDeviceAddress                                 = true
 	enabled_features.vulkan12.timelineSemaphore                                   = true
 	enabled_features.vulkan12.hostQueryReset                                      = b32(any_timestamps)
-	enabled_features.vulkan12.descriptorIndexing                                  = true
-	enabled_features.vulkan12.runtimeDescriptorArray                              = true
-	enabled_features.vulkan12.shaderSampledImageArrayNonUniformIndexing           = true
-	enabled_features.vulkan12.shaderStorageImageArrayNonUniformIndexing           = true
-	enabled_features.vulkan12.descriptorBindingSampledImageUpdateAfterBind        = true
-	enabled_features.vulkan12.descriptorBindingStorageImageUpdateAfterBind        = true
-	enabled_features.vulkan12.descriptorBindingPartiallyBound                     = true
+	enabled_features.vulkan12.descriptorIndexing                                  = b32(!selected.descriptor_heap)
+	enabled_features.vulkan12.runtimeDescriptorArray                              = b32(!selected.descriptor_heap)
+	enabled_features.vulkan12.shaderSampledImageArrayNonUniformIndexing           = b32(!selected.descriptor_heap)
+	enabled_features.vulkan12.shaderStorageImageArrayNonUniformIndexing           = b32(!selected.descriptor_heap)
+	enabled_features.vulkan12.descriptorBindingVariableDescriptorCount            = b32(!selected.descriptor_heap)
 	enabled_features.vulkan13.synchronization2                                    = true
 	enabled_features.vulkan13.dynamicRendering                                    = true
 	enabled_features.vulkan13.maintenance4                                        = true
 	enabled_features.vulkan13.shaderDemoteToHelperInvocation                      = b32(selected.shader_demote_to_helper_invocation)
+	enabled_features.maintenance5.maintenance5                                    = b32(selected.maintenance5)
+	enabled_features.descriptor_heap.descriptorHeap                               = b32(selected.descriptor_heap)
+	enabled_features.untyped_pointers.shaderUntypedPointers                       = b32(selected.descriptor_heap)
+	enabled_features.descriptor_buffer.descriptorBuffer                           = b32(!selected.descriptor_heap)
 	enabled_features.address_commands.deviceAddressCommands                       = b32(selected.address_commands)
 	enabled_features.unified_image_layouts.unifiedImageLayouts                    = b32(selected.unified_image_layouts)
 	enabled_features.swapchain_maintenance.swapchainMaintenance1                  = b32(selected.swapchain_maintenance)
 
-	enabled_device_extensions: [dynamic; 8]cstring
+	enabled_device_extensions: [dynamic; 10]cstring
+	if selected.descriptor_heap {
+		append(&enabled_device_extensions, vk.EXT_DESCRIPTOR_HEAP_EXTENSION_NAME)
+		append(&enabled_device_extensions, vk.KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME)
+		if selected.needs_maintenance5_ext {
+			append(&enabled_device_extensions, vk.KHR_MAINTENANCE_5_EXTENSION_NAME)
+		}
+	} else {
+		append(&enabled_device_extensions, vk.EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME)
+	}
 	if selected.address_commands {
 		append(&enabled_device_extensions, vk.KHR_DEVICE_ADDRESS_COMMANDS_EXTENSION_NAME)
 	}
@@ -396,6 +421,21 @@ create_device :: proc(
 		return nil, unsupported_err(.Memory_Type_Unavailable, "device lacks compatible device-local texture memory type", loc)
 	}
 
+	if state.descriptor_heap {
+		if vk.WriteResourceDescriptorsEXT == nil || vk.WriteSamplerDescriptorsEXT == nil ||
+		   vk.CmdBindResourceHeapEXT == nil || vk.CmdBindSamplerHeapEXT == nil ||
+		   vk.CmdPushDataEXT == nil {
+			return nil, unsupported_err(.Missing_Device_Extension, "VK_EXT_descriptor_heap entry points missing", loc)
+		}
+	} else {
+		if vk.GetDescriptorEXT == nil || vk.GetDescriptorSetLayoutBindingOffsetEXT == nil ||
+		   vk.CmdBindDescriptorBuffersEXT == nil || vk.CmdSetDescriptorBufferOffsetsEXT == nil {
+			return nil, unsupported_err(.Missing_Device_Extension, "VK_EXT_descriptor_buffer entry points missing", loc)
+		}
+	}
+
+	create_descriptor_bindings(state, loc) or_return
+
 	if selected.address_commands {
 		if vk.CmdBindIndexBuffer3KHR == nil || vk.CmdDrawIndirect2KHR == nil || vk.CmdDrawIndexedIndirect2KHR == nil ||
 		   vk.CmdDispatchIndirect2KHR == nil || vk.CmdCopyMemoryKHR == nil ||
@@ -408,59 +448,6 @@ create_device :: proc(
 	} else {
 		state.buffer_map = new(Buffer_Address_Map, state.allocator, loc) or_return
 	}
-
-	v12 := selected.vulkan12_properties
-	limits := selected.properties.limits
-	per_stage_budget := u64(v12.maxPerStageUpdateAfterBindResources)
-	if per_stage_budget > MAX_COLOR_ATTACHMENTS {
-		per_stage_budget = (per_stage_budget - MAX_COLOR_ATTACHMENTS) / 3
-	} else {
-		per_stage_budget = 1
-	}
-
-	state.max_sampled_descriptors = u32(min(
-		u64(MAX_BINDLESS_TEXTURE_DESCRIPTORS),
-		u64(v12.maxPerStageDescriptorUpdateAfterBindSampledImages),
-		u64(v12.maxDescriptorSetUpdateAfterBindSampledImages),
-		per_stage_budget,
-	))
-	state.max_storage_descriptors = u32(min(
-		u64(MAX_BINDLESS_TEXTURE_DESCRIPTORS),
-		u64(v12.maxPerStageDescriptorUpdateAfterBindStorageImages),
-		u64(v12.maxDescriptorSetUpdateAfterBindStorageImages),
-		per_stage_budget,
-	))
-	state.max_sampler_descriptors = u32(min(
-		u64(MAX_BINDLESS_SAMPLER_DESCRIPTORS),
-		u64(limits.maxSamplerAllocationCount),
-		u64(v12.maxPerStageDescriptorUpdateAfterBindSamplers),
-		u64(v12.maxDescriptorSetUpdateAfterBindSamplers),
-		per_stage_budget,
-	))
-	if state.max_sampled_descriptors == 0 || state.max_storage_descriptors == 0 || state.max_sampler_descriptors == 0 {
-		return nil, unsupported_err(.Descriptor_Limit_Exceeded, "device UPDATE_AFTER_BIND descriptor limits are zero", loc)
-	}
-
-	create_texture_set_layout(state.device, state.max_sampled_descriptors, state.max_storage_descriptors, &state.texture_set_layout, loc) or_return
-	create_single_binding_set_layout(state.device, .SAMPLER, state.max_sampler_descriptors, &state.sampler_set_layout, loc) or_return
-
-	set_layouts := [2]vk.DescriptorSetLayout{
-		state.texture_set_layout,
-		state.sampler_set_layout,
-	}
-	push_range := vk.PushConstantRange {
-		stageFlags = WVK_SHADER_STAGES,
-		offset     = 0,
-		size       = size_of(u64),
-	}
-	pipeline_layout_info := vk.PipelineLayoutCreateInfo {
-		sType                  = .PIPELINE_LAYOUT_CREATE_INFO,
-		setLayoutCount         = u32(len(set_layouts)),
-		pSetLayouts            = &set_layouts[0],
-		pushConstantRangeCount = 1,
-		pPushConstantRanges    = &push_range,
-	}
-	vk_check(vk.CreatePipelineLayout(state.device, &pipeline_layout_info, nil, &state.pipeline_layout), "vkCreatePipelineLayout", 0, loc) or_return
 
 	if presentation {
 		type_info := vk.SemaphoreTypeCreateInfo {
@@ -482,7 +469,7 @@ create_device :: proc(
 		has_dedicated_compute_queue        = selected.queue_present[1],
 		has_dedicated_transfer_queue       = selected.queue_present[2],
 		copy_texture_granularity           = selected.copy_texture_granularity if selected.queue_present[2] else {1, 1, 1},
-		max_push_data_size                 = u64(selected.properties.limits.maxPushConstantsSize),
+		max_push_data_size                 = u64(state.heap_properties.maxPushDataSize) if state.descriptor_heap else u64(selected.properties.limits.maxPushConstantsSize),
 		max_sampled_descriptors            = state.max_sampled_descriptors,
 		max_storage_descriptors            = state.max_storage_descriptors,
 		max_sampler_descriptors            = state.max_sampler_descriptors,
@@ -494,6 +481,7 @@ create_device :: proc(
 		texture_compression_astc           = selected.texture_compression_astc,
 		storage_input_output16             = selected.storage_input_output16,
 		storage_read_without_format        = selected.storage_read_without_format,
+		storage_write_without_format       = selected.storage_write_without_format,
 		vertex_pipeline_stores_and_atomics = selected.vertex_pipeline_stores_and_atomics,
 		shader_demote_to_helper_invocation = selected.shader_demote_to_helper_invocation,
 		draw_indirect_count                = selected.draw_indirect_count,
@@ -502,6 +490,7 @@ create_device :: proc(
 		storage_push_constant16            = selected.storage_push_constant16,
 		unified_image_layouts              = selected.unified_image_layouts,
 		has_swapchain_maintenance          = selected.swapchain_maintenance,
+		descriptor_buffer_fallback         = !state.descriptor_heap,
 	}
 
 	if presentation {
@@ -547,8 +536,9 @@ destroy_device :: proc(d: ^Device, loc := #caller_location) {
 	}
 	if d.device != nil {
 		if d.pipeline_layout != 0 do vk.DestroyPipelineLayout(d.device, d.pipeline_layout, nil)
-		if d.sampler_set_layout != 0 do vk.DestroyDescriptorSetLayout(d.device, d.sampler_set_layout, nil)
-		if d.texture_set_layout != 0 do vk.DestroyDescriptorSetLayout(d.device, d.texture_set_layout, nil)
+		for layout in d.descriptor_layouts {
+			if layout != 0 do vk.DestroyDescriptorSetLayout(d.device, layout, nil)
+		}
 		vk.DestroyDevice(d.device, nil)
 	}
 	if d.instance != nil && d.surface != 0 do vk.DestroySurfaceKHR(d.instance, d.surface, nil)
