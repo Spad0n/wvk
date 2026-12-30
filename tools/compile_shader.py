@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compile one HLSL entry point into a dual-backend wvk Vulkan shader package ("WVKS").
 
-Each package embeds both:
-  1. Native VK_EXT_descriptor_heap SPIR-V (-DWVK_DESCRIPTOR_HEAP -fspv-use-descriptor-heap -fspv-use-unknown-image-format)
+Each package embeds both (compiled with HLSL 2021, `-enable-16bit-types`, and `-fspv-use-unknown-image-format`):
+  1. Native VK_EXT_descriptor_heap SPIR-V (-DWVK_DESCRIPTOR_HEAP -fspv-use-descriptor-heap)
   2. Fallback VK_EXT_descriptor_buffer SPIR-V (-DWVK_DESCRIPTOR_BUFFER)
 
 Binary format (little-endian, 4-byte aligned for Odin `#load(..., []u32)`):
@@ -120,8 +120,12 @@ def compile_shader(
         base_cmd = [
             dxc,
             "-spirv",
+            "-HV",
+            "2021",
+            "-enable-16bit-types",
             "-fspv-target-env=vulkan1.3",
             "-fvk-use-scalar-layout",
+            "-fspv-use-unknown-image-format",
             "-T",
             profile,
             "-E",
@@ -137,7 +141,6 @@ def compile_shader(
                 + [
                     "-DWVK_DESCRIPTOR_HEAP",
                     "-fspv-use-descriptor-heap",
-                    "-fspv-use-unknown-image-format",
                     str(source),
                     "-Fo",
                     str(heap_path),

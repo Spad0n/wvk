@@ -23,7 +23,7 @@ void computeMain(uint3 tid : SV_DispatchThreadID)
             uint v = gpu_load<uint>(root.values, idx);
             gpu_store<uint>(root.values, idx, v * 2u + 7u);
         }
-        RWTexture2D<float4> dst = gpu_rw_texture_2d_rgba8(root.storage_slot);
+        RWTexture2D<float4> dst = gpu_rw_texture_2d(root.storage_slot);
         dst[tid.xy] = float4(0.25f, 0.5f, 0.75f, 1.0f);
     }
 }
@@ -81,8 +81,8 @@ PointVertexOut pointVertexMain(uint vid : SV_VertexID)
 float4 fragmentMain(VertexOut input) : SV_Target0
 {
     // Exercise explicit non-uniform texture and sampler helpers alongside uniform gpu_root.
-    // `storage_slot` holds a `.Sampled` descriptor to the compute-written storage texture so this shader
-    // runs natively with VK_EXT_descriptor_heap even when `shaderStorageImageReadWithoutFormat` is false.
+    // `storage_slot` holds a `.Sampled` descriptor to the compute-written storage texture (verifying unified
+    // sampled/storage descriptors across both native descriptor_heap and descriptor_buffer fallback).
     GraphicsRoot root = gpu_root<GraphicsRoot>();
     Texture2D<float4> sampled_tex = gpu_texture_2d_nonuniform(root.sampled_slot);
     Texture2D<float4> storage_tex = gpu_texture_2d_nonuniform(root.storage_slot);

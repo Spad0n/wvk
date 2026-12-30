@@ -85,7 +85,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     float4 texel;
     if ((root.flags & IMGUI_FLAG_DEPTH_GRAYSCALE) != 0u)
     {
-        float d = gpu_texture_2d_f(root.texture_index).Sample(smp, input.uv);
+        float d = gpu_texture_2d<float>(root.texture_index).Sample(smp, input.uv);
         float3 gray = float3(d, d, d);
         if ((root.flags & IMGUI_FLAG_SRGB_TARGET) != 0u)
         {
@@ -95,7 +95,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     }
     else if ((root.flags & IMGUI_FLAG_ALPHA8) != 0u)
     {
-        float a = gpu_texture_2d_f(root.texture_index).Sample(smp, input.uv);
+        float a = gpu_texture_2d<float>(root.texture_index).Sample(smp, input.uv);
         texel = float4(1.0f, 1.0f, 1.0f, a);
     }
     else
