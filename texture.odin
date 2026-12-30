@@ -47,6 +47,11 @@ get_texture_size_align :: proc(
 	loc := #caller_location,
 ) -> (res: Size_Align, err: Error) {
 	assert(device != nil, "get_texture_size_align called with a null device", loc)
+	actual_format := desc.format if desc.format != .Undefined else .Rgba8_Unorm
+	actual_usage  := desc.usage if desc.usage != {} else {.Sampled}
+	if !supports_texture_format(device, actual_format, actual_usage, loc) {
+		return {}, unsupported_err(.Texture_Format_Unsupported, "texture format does not support requested usage on this GPU", loc)
+	}
 	texture: Prepared_Texture
 	prepare_texture(device, desc, &texture)
 	supported := supports_image_create_info(device, &texture.image_info, nil, loc) or_return
@@ -68,6 +73,11 @@ create_texture :: proc(
 	loc := #caller_location,
 ) -> (tex: ^Texture, err: Error) {
 	assert(device != nil && heap.owner != nil && heap.owner.state == device, "create_texture requires a valid device and matching Texture_Heap", loc)
+	actual_format := desc.format if desc.format != .Undefined else .Rgba8_Unorm
+	actual_usage  := desc.usage if desc.usage != {} else {.Sampled}
+	if !supports_texture_format(device, actual_format, actual_usage, loc) {
+		return nil, unsupported_err(.Texture_Format_Unsupported, "texture format does not support requested usage on this GPU", loc)
+	}
 	texture: Prepared_Texture
 	prepare_texture(device, desc, &texture)
 

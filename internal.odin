@@ -49,7 +49,6 @@ WVK_MINIMAL_PROFILE                     :: #config(WVK_MINIMAL_PROFILE, false)
 WVK_DISABLE_DESCRIPTOR_HEAP             :: #config(WVK_DISABLE_DESCRIPTOR_HEAP, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_DEVICE_ADDRESS_COMMANDS     :: #config(WVK_DISABLE_DEVICE_ADDRESS_COMMANDS, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS       :: #config(WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS, WVK_MINIMAL_PROFILE)
-WVK_DISABLE_STORAGE_READ_WITHOUT_FORMAT :: #config(WVK_DISABLE_STORAGE_READ_WITHOUT_FORMAT, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_VERTEX_STORES               :: #config(WVK_DISABLE_VERTEX_STORES, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_SHADER_DEMOTE               :: #config(WVK_DISABLE_SHADER_DEMOTE, WVK_MINIMAL_PROFILE)
 WVK_DISABLE_MULTI_QUEUE                 :: #config(WVK_DISABLE_MULTI_QUEUE, WVK_MINIMAL_PROFILE)
@@ -262,8 +261,6 @@ Candidate :: struct {
 	texture_compression_etc2:           bool,
 	storage_input_output16:             bool,
 	storage_push_constant16:            bool,
-	storage_read_without_format:        bool,
-	storage_write_without_format:       bool,
 	vertex_pipeline_stores_and_atomics: bool,
 	shader_demote_to_helper_invocation: bool,
 	draw_indirect_count:                bool,
@@ -454,7 +451,7 @@ to_vk_view_type :: proc "contextless" (type: Texture_Type) -> vk.ImageViewType {
 required_format_features :: proc "contextless" (usage: Texture_Usage) -> vk.FormatFeatureFlags2 {
 	result: vk.FormatFeatureFlags2
 	if .Sampled in usage                  do result += {.SAMPLED_IMAGE}
-	if .Storage in usage                  do result += {.STORAGE_IMAGE, .STORAGE_WRITE_WITHOUT_FORMAT}
+	if .Storage in usage                  do result += {.STORAGE_IMAGE, .STORAGE_READ_WITHOUT_FORMAT, .STORAGE_WRITE_WITHOUT_FORMAT}
 	if .Color_Attachment in usage         do result += {.COLOR_ATTACHMENT}
 	if .Depth_Stencil_Attachment in usage do result += {.DEPTH_STENCIL_ATTACHMENT}
 	if .Transfer_Source in usage          do result += {.TRANSFER_SRC}
@@ -1457,7 +1454,6 @@ inspect_candidate :: proc(
 		bool(features.descriptor_heap.descriptorHeap) &&
 		bool(features.untyped_pointers.shaderUntypedPointers) &&
 		bool(features.maintenance5.maintenance5) &&
-		bool(features.core.features.shaderStorageImageWriteWithoutFormat) &&
 		u64(result.heap_properties.maxPushDataSize) >= size_of(u64)
 
 	buffer_fallback_ok := buffer_extension &&
@@ -1474,7 +1470,7 @@ inspect_candidate :: proc(
 
 	if !native_heap_ok && !buffer_fallback_ok {
 		if can_try_native_heap && !buffer_extension {
-			output.rejection_reason = "missing required descriptor heap features (descriptorHeap, shaderUntypedPointers, maintenance5, shaderStorageImageWriteWithoutFormat)"
+			output.rejection_reason = "missing required descriptor heap features (descriptorHeap, shaderUntypedPointers, maintenance5)"
 		} else {
 			output.rejection_reason = "missing required descriptor buffer features (descriptorBuffer, runtimeDescriptorArray, variableDescriptorCount, nonUniformIndexing)"
 		}
@@ -1522,8 +1518,6 @@ inspect_candidate :: proc(
 	result.texture_compression_etc2           = bool(features.core.features.textureCompressionETC2)
 	result.storage_input_output16             = bool(features.vulkan11.storageInputOutput16)
 	result.storage_push_constant16            = bool(features.vulkan11.storagePushConstant16)
-	result.storage_read_without_format        = bool(features.core.features.shaderStorageImageReadWithoutFormat)
-	result.storage_write_without_format       = bool(features.core.features.shaderStorageImageWriteWithoutFormat)
 	result.vertex_pipeline_stores_and_atomics = bool(features.core.features.vertexPipelineStoresAndAtomics)
 	result.shader_demote_to_helper_invocation = bool(features.vulkan13.shaderDemoteToHelperInvocation)
 	result.draw_indirect_count                = bool(features.vulkan12.drawIndirectCount)
@@ -1534,7 +1528,6 @@ inspect_candidate :: proc(
 
 	when WVK_DISABLE_DEVICE_ADDRESS_COMMANDS     do result.address_commands                   = false
 	when WVK_DISABLE_UNIFIED_IMAGE_LAYOUTS       do result.unified_image_layouts              = false
-	when WVK_DISABLE_STORAGE_READ_WITHOUT_FORMAT do result.storage_read_without_format        = false
 	when WVK_DISABLE_VERTEX_STORES               do result.vertex_pipeline_stores_and_atomics = false
 	when WVK_DISABLE_SHADER_DEMOTE               do result.shader_demote_to_helper_invocation = false
 	when WVK_DISABLE_DRAW_INDIRECT_COUNT         do result.draw_indirect_count                = false

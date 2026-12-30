@@ -341,8 +341,6 @@ create_device :: proc(
 	enabled_features.core.features.textureCompressionETC2                         = b32(selected.texture_compression_etc2)
 	enabled_features.core.features.fragmentStoresAndAtomics                       = true
 	enabled_features.core.features.vertexPipelineStoresAndAtomics                 = b32(selected.vertex_pipeline_stores_and_atomics)
-	enabled_features.core.features.shaderStorageImageReadWithoutFormat            = b32(selected.storage_read_without_format)
-	enabled_features.core.features.shaderStorageImageWriteWithoutFormat           = b32(selected.storage_write_without_format)
 	enabled_features.core.features.multiDrawIndirect                              = true
 	enabled_features.core.features.drawIndirectFirstInstance                      = true
 	enabled_features.core.features.shaderSampledImageArrayDynamicIndexing         = b32(!selected.descriptor_heap)
@@ -480,8 +478,6 @@ create_device :: proc(
 		texture_compression_bc             = selected.texture_compression_bc,
 		texture_compression_astc           = selected.texture_compression_astc,
 		storage_input_output16             = selected.storage_input_output16,
-		storage_read_without_format        = selected.storage_read_without_format,
-		storage_write_without_format       = selected.storage_write_without_format,
 		vertex_pipeline_stores_and_atomics = selected.vertex_pipeline_stores_and_atomics,
 		shader_demote_to_helper_invocation = selected.shader_demote_to_helper_invocation,
 		draw_indirect_count                = selected.draw_indirect_count,

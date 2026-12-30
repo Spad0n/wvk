@@ -511,8 +511,6 @@ Device_Caps :: struct {
 	texture_compression_bc:             bool,
 	texture_compression_astc:           bool,
 	storage_input_output16:             bool,
-	storage_read_without_format:        bool,
-	storage_write_without_format:       bool,
 	vertex_pipeline_stores_and_atomics: bool,
 	shader_demote_to_helper_invocation: bool,
 	draw_indirect_count:                bool, // Optional Vulkan 1.2 core: check before `draw_*_indirect_count`.

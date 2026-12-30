@@ -84,7 +84,6 @@ For testing fallback paths on desktop GPUs, `wvk` exposes optional `-define:` fl
 - `WVK_DISABLE_DRAW_INDIRECT_COUNT=true`
 - `WVK_DISABLE_DEPTH_CLAMP=true`
 - `WVK_DISABLE_WIREFRAME=true`
-- `WVK_DISABLE_STORAGE_READ_WITHOUT_FORMAT=true`
 - `WVK_DISABLE_VERTEX_STORES=true`
 - `WVK_DISABLE_SHADER_DEMOTE=true`
 - `WVK_DISABLE_SWAPCHAIN_MAINTENANCE=true`
